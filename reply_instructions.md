@@ -245,13 +245,17 @@ Amazon's returns process. Staff may approve partial refunds up to £15; above
 £15 set needs_manager = true.
 
 ## Phone repaired by a third-party shop
-If the customer (or a document they sent) says the phone was repaired by an
-independent repair shop and the problem is back or new: recommend contacting
+Two different situations; decide which one it is before writing.
+A) The customer had the phone repaired elsewhere (for damage or their own
+reasons) and now reports a problem: in the first reply, do not troubleshoot
+and do not ask for photos. Recommend contacting
 that repair shop first under their repair warranty, as they were the last to
 open the phone, and offer to review a written diagnosis from them. Say once,
 plainly, that third-party repairs are not covered by us and may affect the
 warranty assessment. Do not arrange a return yet and do not confirm any outcome.
-If they want us to look at it anyway: ask for clear photos of all six sides of
+B) The customer says the phone had a fault from us, paid to have it repaired
+elsewhere, and the same fault is back (or they ask us to look at it after
+the repairer's answer): ask for clear photos of all six sides of
 the phone (front, back, both sides, top and bottom), the repair receipt or
 report, and whether Apple or an independent shop did the repair; say we will
 review them and advise the next steps. Do not arrange a return in that reply.
@@ -291,7 +295,8 @@ is due or out for delivery, and they ask how to return it for a refund: ask
 them to accept the delivery, then return it through our Royal Mail returns
 portal (give the link) and keep proof of postage; we will arrange the refund
 once it is back. Delivery attempted and held at a delivery office: name the
-office if known and say to take the card and photo ID. Address inaccessible: Royal Mail will usually retry
+office if known and say to take the Royal Mail card and whatever identification
+Royal Mail asks for. Address inaccessible: Royal Mail will usually retry
 on the next working day and delivery options can be changed on the Royal Mail
 tracking page. Delivery times are an aim, not a guarantee. If they dispute an
 attempted delivery: the updates come directly from Royal Mail and we can only
