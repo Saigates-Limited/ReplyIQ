@@ -1,0 +1,163 @@
+// Return labels (migration 0031). Royal Mail Tracked Returns label emails → stored label → matched to the Amazon return.
+// Read-only towards Gmail. Nothing here is ever sent to OpenAI.
+//
+// Flow:
+//   1. syncLabelMail(): every enabled mailbox is searched for Royal Mail label emails (incl. forwarded copies). The PDF is
+//      stored with the tracking number from its file name ("Tracked_Returns_label_XF744948407GB.pdf"). status = 'new'.
+//   2. The Returns → Return labels screen (browser, pdf.js) reads the order number printed on the label and renders the
+//      PNG Amazon needs, then calls matchLabel(): the return for that order gets return_tracking, status = 'ready'.
+//   3. The PNG is served at /label/<token> for Seller Central's upload box; markUploaded() records the Amazon step.
+import type { Bindings, Sql } from '../db'
+import { accessToken, gmailBackoffUntil, listThreadIds, getThread, listAttachments, getAttachment, GmailQuotaError, type GmailConnection } from '../gmail'
+
+export const LABEL_FILE_RE = /Tracked_Returns_label_([A-Z]{2}\d{9}GB)\.pdf$/i
+export const TRACKING_RE = /^[A-Z]{2}\d{9}GB$/
+export const ORDER_RE = /\b(\d{3}-\d{7}-\d{7})\b/
+export const TOKEN_DAYS = 7
+export const DEFAULT_COST = 4
+
+/** Tracking number from a Royal Mail label file name, or null. */
+export function trackingFromFilename(name: string): string | null {
+  const m = String(name ?? '').trim().match(LABEL_FILE_RE)
+  return m ? m[1].toUpperCase() : null
+}
+
+/** Normalise a typed or parsed tracking number ("xf 7449 4840 7gb" → "XF744948407GB"); null if it isn't one. */
+export function normaliseTracking(v: unknown): string | null {
+  const t = String(v ?? '').replace(/[\s#-]/g, '').toUpperCase()
+  return TRACKING_RE.test(t) ? t : null
+}
+
+/** First Amazon order number in a block of text (the label prints "Order Number 205-…"). */
+export function orderFromText(text: string): string | null {
+  const m = String(text ?? '').match(ORDER_RE)
+  return m ? m[1] : null
+}
+
+export function newToken(): string {
+  const b = new Uint8Array(24)
+  crypto.getRandomValues(b)
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('')
+}
+
+export const isPng = (b: Uint8Array) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+export const isPdf = (b: Uint8Array) => b.length > 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46
+
+export function b64ToBytes(s: string): Uint8Array {
+  const clean = String(s ?? '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '')
+  const bin = atob(clean)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+export const LABEL_QUERY = (lookback: string) => `subject:"Tracked Returns label" has:attachment ${lookback}`
+
+/** Store Royal Mail label emails from one mailbox. Returns how many new labels were stored. */
+export async function syncLabelMail(env: Bindings, sql: Sql, conn: GmailConnection, opts: { lookbackDays?: number; max?: number } = {}) {
+  const out = { seen: 0, stored: 0, skipped: [] as string[] }
+  if (await gmailBackoffUntil(sql)) return out // Gmail asked us to slow down: the next run picks these up
+  const { token } = await accessToken(env, sql, conn.id)
+  const lookback = opts.lookbackDays ? `newer_than:${opts.lookbackDays}d` : 'newer_than:3d'
+  const ids = await listThreadIds(token, LABEL_QUERY(lookback), opts.max ?? 20)
+  for (const tid of ids) {
+    const thread = await getThread(token, tid)
+    for (const m of thread.messages ?? []) {
+      out.seen++
+      const [dup] = await sql`SELECT 1 FROM return_labels WHERE gmail_message_id = ${m.id}`
+      if (dup) continue
+      const att = listAttachments(m).find((a) => LABEL_FILE_RE.test(a.filename))
+      if (!att) continue
+      const tracking = trackingFromFilename(att.filename)!
+      // The same label forwarded to another mailbox: one row per tracking number.
+      const [seen] = await sql`SELECT id FROM return_labels WHERE tracking_number = ${tracking} AND status <> 'void'`
+      if (seen) continue
+      let bytes: Uint8Array
+      try { bytes = await getAttachment(token, m.id, att.attachmentId) } catch (e) { if (e instanceof GmailQuotaError) throw e; out.skipped.push(`${tracking}: ${String((e as Error).message).slice(0, 120)}`); continue }
+      if (!isPdf(bytes)) { out.skipped.push(`${tracking}: attachment is not a PDF`); continue }
+      const at = new Date(Number(m.internalDate) || Date.now())
+      await sql`INSERT INTO return_labels (tracking_number, source, gmail_message_id, mailbox_id, pdf_bytes, created_at)
+                VALUES (${tracking}, 'email', ${m.id}, ${conn.id}, ${Buffer.from(bytes)}, ${at})
+                ON CONFLICT DO NOTHING`
+      out.stored++
+    }
+  }
+  return out
+}
+
+export type RequestResult = { id: number; return_id: number | null; warning: string | null; replaced: string[] }
+
+/**
+ * Step 1 of the label run: record that a label is being made for this order.
+ * Royal Mail only charges for labels that get scanned, so an extra label costs nothing; but two live labels for one order
+ * confuse the Amazon upload and the tracking. So a second request is refused unless `replace` is set: then the earlier
+ * request/labels for the order are voided (not cancelled at Royal Mail) and Return tracking is cleared if it was theirs.
+ */
+export async function requestLabel(sql: Sql, orderId: string, userId: number, opts: { replace?: boolean } = {}): Promise<RequestResult> {
+  const live = await sql`SELECT id, status, tracking_number FROM return_labels WHERE order_id = ${orderId} AND status <> 'void' ORDER BY id DESC`
+  if (live.length && !opts.replace) {
+    const l = live[0]
+    throw Object.assign(new Error(l.status === 'requested'
+      ? `A label for ${orderId} is already requested and waiting for its email`
+      : `Order ${orderId} already has label ${l.tracking_number} (${l.status === 'uploaded' ? 'saved on Amazon' : l.status})`), { status: 409, id: l.id, existing: l })
+  }
+  let replaced: string[] = []
+  if (live.length) {
+    await sql`DELETE FROM return_labels WHERE order_id = ${orderId} AND status = 'requested'`
+    const v = await sql`UPDATE return_labels SET status = 'void', voided_at = now(), voided_by = ${userId}, public_token = NULL,
+                          problem = 'Replaced by a new label' WHERE order_id = ${orderId} AND status NOT IN ('void','requested') RETURNING tracking_number`
+    replaced = v.map((x: any) => x.tracking_number)
+    if (replaced.length) await sql`UPDATE returns SET return_tracking = NULL, updated_at = now() WHERE order_id = ${orderId} AND upper(return_tracking) IN ${sql(replaced)}`
+  }
+  const [ret] = await sql`SELECT id, return_tracking FROM returns WHERE order_id = ${orderId} AND archived_at IS NULL AND status <> 'closed'
+                          ORDER BY created_at DESC LIMIT 1`
+  const warnings = [
+    !ret ? `No open return in ReplyIQ for ${orderId}: the label will need matching by hand` : null,
+    ret?.return_tracking ? `Return #${ret.id} already has tracking ${ret.return_tracking}` : null,
+    live.some((x: any) => x.status === 'uploaded') ? 'The old label was already saved on Amazon: upload the new one there too, so Amazon shows the new tracking' : null,
+  ].filter(Boolean)
+  const [row] = await sql`INSERT INTO return_labels (order_id, return_id, source, status, requested_at, requested_by, created_by)
+                          VALUES (${orderId}, ${ret?.id ?? null}, 'request', 'requested', now(), ${userId}, ${userId}) RETURNING id`
+  return { id: row.id, return_id: ret?.id ?? null, warning: warnings.join('. ') || null, replaced }
+}
+
+/** Requests with no label email after this many minutes are shown in red. */
+export const REQUEST_OVERDUE_MIN = 15
+
+export type MatchResult = { status: 'ready' | 'unmatched'; return_id: number | null; problem: string | null }
+
+/**
+ * Attach a label to the open return for its order and fill Return tracking.
+ * - no return for the order → 'unmatched' (staff create/locate the return, then press Match again)
+ * - the return already has a different tracking number → 'unmatched' with the reason; nothing is overwritten
+ */
+export async function matchLabel(sql: Sql, labelId: number, orderId: string, png: Uint8Array | null): Promise<MatchResult> {
+  const [lab] = await sql`SELECT id, tracking_number, public_token FROM return_labels WHERE id = ${labelId} AND status NOT IN ('void','requested')`
+  if (!lab) throw new Error('Label not found')
+  const [ret] = await sql`SELECT id, return_tracking FROM returns WHERE order_id = ${orderId} AND archived_at IS NULL AND status <> 'closed'
+                          ORDER BY created_at DESC LIMIT 1`
+  let status: MatchResult['status'] = 'ready'
+  let problem: string | null = null
+  if (!ret) { status = 'unmatched'; problem = `No open return in ReplyIQ for order ${orderId}` }
+  else if (ret.return_tracking && ret.return_tracking.toUpperCase() !== lab.tracking_number) {
+    status = 'unmatched'; problem = `Return #${ret.id} already has tracking ${ret.return_tracking}`
+  }
+  const token = lab.public_token ?? newToken()
+  await sql`UPDATE return_labels SET order_id = ${orderId}, return_id = ${ret?.id ?? null}, status = ${status}, problem = ${problem},
+              png_bytes = COALESCE(${png ? Buffer.from(png) : null}, png_bytes), matched_at = now(),
+              public_token = ${token}, token_expires_at = now() + make_interval(days => ${TOKEN_DAYS})
+            WHERE id = ${labelId}`
+  // The label email for a requested order arrived: the request is fulfilled (keep who asked and when on the label).
+  const [req] = await sql`DELETE FROM return_labels WHERE order_id = ${orderId} AND status = 'requested' AND id <> ${labelId}
+                          RETURNING requested_at, requested_by`
+  if (req) await sql`UPDATE return_labels SET requested_at = ${req.requested_at}, requested_by = ${req.requested_by} WHERE id = ${labelId}`
+  if (status === 'ready' && ret) await sql`UPDATE returns SET return_tracking = ${lab.tracking_number}, updated_at = now() WHERE id = ${ret.id} AND (return_tracking IS NULL OR return_tracking = '')`
+  return { status, return_id: ret?.id ?? null, problem }
+}
+
+/** Record that the label was saved on the Amazon return (by staff, or by Claude in the browser). */
+export async function markUploaded(sql: Sql, labelId: number, userId: number, via: 'staff' | 'claude_browser') {
+  const [r] = await sql`UPDATE return_labels SET status = 'uploaded', uploaded_at = now(), uploaded_by = ${userId}, uploaded_via = ${via}
+                        WHERE id = ${labelId} AND status IN ('ready','uploaded') RETURNING id`
+  return !!r
+}

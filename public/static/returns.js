@@ -14,12 +14,15 @@ window.RiqReturns = function (h) {
   const lbl = (group, v) => (L && L[group] && L[group][v]) || v || '—'
 
   // ───────── sub-tabs under Returns ─────────
-  const TABS = [['physical', 'Physical returns', '/returns'], ['notices', 'Amazon notices', '/returns/notices'], ['refunds', 'Refunds without return', '/returns/refunds'], ['reports', 'Reports', '/returns/reports']]
+  const TABS = [['physical', 'Physical returns', '/returns'], ['labels', 'Return labels', '/returns/labels'], ['notices', 'Amazon notices', '/returns/notices'], ['refunds', 'Refunds without return', '/returns/refunds'], ['reports', 'Reports', '/returns/reports']]
   function tabs(active, counts = {}) {
     return `<nav id="returns-tabs" class="flex flex-wrap gap-1 mb-4 border-b border-slate-200">${TABS.map(([k, l, href]) => `<a href="${href}" data-link class="px-3 py-2 text-sm -mb-px border-b-2 ${active === k ? 'border-slate-900 font-semibold' : 'border-transparent text-slate-500 hover:text-slate-800'}">${l}${counts[k] ? ` <span class="ml-1 px-1.5 rounded-full text-[10px] font-bold ${k === 'refunds' ? 'bg-red-600 text-white' : 'bg-slate-200 text-slate-700'}">${counts[k]}</span>` : ''}</a>`).join('')}</nav>`
   }
   async function counts() {
-    try { const { data } = await axios.get('/api/returns/summary'); return { physical: data.open, refunds: data.refund_alerts, _summary: data } } catch { return {} }
+    try {
+      const [{ data }, lb] = await Promise.all([axios.get('/api/returns/summary'), axios.get('/api/return-labels/summary').catch(() => ({ data: {} }))])
+      return { physical: data.open, refunds: data.refund_alerts, labels: (lb.data.requested || 0) + (lb.data.new || 0) + (lb.data.ready || 0) + (lb.data.unmatched || 0), _summary: data }
+    } catch { return {} }
   }
 
   // ───────── Physical returns list ─────────
@@ -493,6 +496,158 @@ window.RiqReturns = function (h) {
     document.getElementById('rp-new').onclick = () => newReturnModal({ order_id: k?.order_id, case_id: caseId, sku: k?.sku })
   }
 
+  // ───────── Return labels (Royal Mail Tracked Returns → Amazon "Pending label"; migration 0031) ─────────
+  // Royal Mail emails each label PDF to a connected mailbox; ReplyIQ stores it. This screen reads the order number printed on
+  // the label and makes the PNG Amazon needs (pdf.js, in this browser), which fills Return tracking on the matching return.
+  const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/'
+  let pdfjsP = null
+  const loadPdfjs = () => pdfjsP || (pdfjsP = new Promise((res, rej) => {
+    if (window.pdfjsLib) return res(window.pdfjsLib)
+    const s = document.createElement('script'); s.src = PDFJS + 'pdf.min.js'
+    s.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js'; res(window.pdfjsLib) }
+    s.onerror = () => { pdfjsP = null; rej(new Error('Could not load the PDF reader')) }
+    document.head.appendChild(s)
+  }))
+  const ORDER_RE = /\b(\d{3}-\d{7}-\d{7})\b/
+  const blobToB64 = (blob) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(blob) })
+  // Page 1 → { order, png (base64) }. The label sits top-left on an A4 page: crop to the printed area.
+  async function readLabelPdf(buf) {
+    const pdfjs = await loadPdfjs()
+    const pdf = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise
+    const page = await pdf.getPage(1)
+    const text = (await page.getTextContent()).items.map((i) => i.str).join(' ')
+    const order = (text.match(ORDER_RE) || [])[1] || null
+    const vp = page.getViewport({ scale: 3 })
+    const cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height)
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height)
+    await page.render({ canvasContext: ctx, viewport: vp }).promise
+    const d = ctx.getImageData(0, 0, cv.width, cv.height).data
+    let x0 = cv.width, y0 = cv.height, x1 = 0, y1 = 0
+    for (let y = 0; y < cv.height; y += 2) for (let x = 0; x < cv.width; x += 2) { const i = (y * cv.width + x) * 4; if (d[i] < 200 || d[i + 1] < 200 || d[i + 2] < 200) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y } }
+    const pad = 20; x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(cv.width, x1 + pad); y1 = Math.min(cv.height, y1 + pad)
+    const out = document.createElement('canvas'); out.width = Math.max(1, x1 - x0); out.height = Math.max(1, y1 - y0)
+    out.getContext('2d').drawImage(cv, x0, y0, out.width, out.height, 0, 0, out.width, out.height)
+    const blob = await new Promise((r) => out.toBlob(r, 'image/png'))
+    return { order, png: await blobToB64(blob) }
+  }
+  async function processNew(rows, onDone) {
+    let n = 0
+    for (const r of rows.filter((x) => x.status === 'new' && x.has_pdf)) {
+      try {
+        const buf = await (await fetch(`/api/return-labels/${r.id}/pdf`)).arrayBuffer()
+        const { order, png } = await readLabelPdf(buf)
+        if (!order) { toast(`${r.tracking_number}: no order number found on the label — use Match`, 'err'); continue }
+        await axios.post(`/api/return-labels/${r.id}/match`, { order_id: order, png }); n++
+      } catch (e) { toast(`${r.tracking_number}: ${e.response?.data?.error || e.message}`, 'err') }
+    }
+    if (n) onDone()
+  }
+
+  const LSTATUS = { requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'] }
+  const LVIEWS = [['todo', 'To do'], ['uploaded', 'Saved on Amazon (30 days)'], ['all', 'All']]
+  let lview = 'todo'
+  async function renderLabels() {
+    app.innerHTML = `<p class="text-slate-500"><i class="fas fa-spinner fa-spin mr-2"></i>Loading return labels…</p>`
+    let data, c
+    try { ;[{ data }, c] = await Promise.all([axios.get('/api/return-labels', { params: { view: lview } }), counts()]) } catch (e) { return h.renderError(e) }
+    const rows = data.rows
+    app.innerHTML = `
+      <section id="return-labels">
+        <div class="flex flex-wrap items-end justify-between gap-4 mb-2">
+          <div><h1 class="text-2xl font-bold"><i class="fas fa-tag mr-2 text-slate-400"></i>Returns</h1>
+            <p class="text-sm text-slate-500">Royal Mail Tracked Returns labels, one return at a time: <b>1</b> Request label (order number) → <b>2</b> make it on the Royal Mail returns portal (email saigateslimited@gmail.com) → <b>3</b> Check mail now → <b>4</b> ReplyIQ reads the label and fills <b>Return tracking</b> → <b>5</b> upload it on the Amazon return (Royal Mail, £4.00) → <b>6</b> Saved on Amazon.</p></div>
+          <div class="flex flex-wrap gap-2">
+            <button id="rl-req" class="px-3 py-1.5 rounded-md bg-violet-700 text-white text-sm"><i class="fas fa-plus mr-1"></i>Request label</button>
+            <button id="rl-mail" class="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-sm"><i class="fas fa-envelope mr-1"></i>Check mail now</button>
+            <button id="rl-upload" class="px-3 py-1.5 rounded-md bg-slate-900 text-white text-sm"><i class="fas fa-upload mr-1"></i>Upload label file</button>
+            <input id="rl-file" type="file" accept="application/pdf,image/png" class="hidden">
+          </div>
+        </div>
+        ${tabs('labels', c)}
+        <div class="flex flex-wrap gap-1 mb-3">${LVIEWS.map(([k, l]) => `<button data-lview="${k}" class="px-3 py-1 rounded-full text-xs ${lview === k ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-600'}">${l}</button>`).join('')}</div>
+        <div class="bg-white rounded-xl shadow-sm overflow-hidden">
+          <table class="riq"><thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500"><tr>
+            <th class="px-4 py-3">Label received</th><th class="px-4 py-3">Order</th><th class="px-4 py-3">Tracking</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 text-right">Actions</th>
+          </tr></thead><tbody>${rows.length ? rows.map((r) => { const [st, cls] = LSTATUS[r.status] || [r.status, '']; return `
+            <tr class="border-b border-slate-100">
+              <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : 'uploaded'}</div></td>
+              <td class="px-4 py-3">${r.order_id ? (r.return_id ? `<a href="/returns/${r.return_id}" data-link class="font-mono text-xs text-sky-700">${esc(r.order_id)}</a>` : `<span class="font-mono text-xs">${esc(r.order_id)}</span>`) : '<span class="text-slate-400 text-xs">—</span>'}<div class="text-xs text-slate-500">${esc(r.case_ref || '')} ${esc(r.sku || '')}</div></td>
+              <td class="px-4 py-3 font-mono text-xs">${r.tracking_number ? `${esc(r.tracking_number)} <button class="text-slate-400 hover:text-slate-700" data-copy="${esc(r.tracking_number)}" title="Copy"><i class="far fa-copy"></i></button>` : '<span class="text-slate-400">—</span>'}</td>
+              <td class="px-4 py-3">${pill(st, cls)}${r.overdue ? `<div class="text-[11px] text-red-700 font-semibold mt-1">No Royal Mail email after 15 min — check the label was created with saigateslimited@gmail.com, then Check mail now (or upload the PDF)</div>` : ''}${r.problem ? `<div class="text-[11px] text-amber-800 mt-1">${esc(r.problem)}</div>` : ''}${r.uploaded_at ? `<div class="text-[11px] text-emerald-700 mt-1">${fmtDateTime(r.uploaded_at)} · ${esc(r.uploaded_by_name || '')}${r.uploaded_via === 'claude_browser' ? ' (Claude)' : ''}</div>` : ''}</td>
+              <td class="px-4 py-3 text-right whitespace-nowrap text-xs">
+                ${r.has_png ? `<a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/png" download="${esc((r.order_id || 'label') + '_' + r.tracking_number)}.png"><i class="fas fa-image mr-1"></i>PNG</a>` : ''}
+                ${r.has_pdf ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/pdf" target="_blank" rel="noopener"><i class="fas fa-file-pdf mr-1"></i>PDF</a>` : ''}
+                ${['new', 'unmatched'].includes(r.status) ? ` <button class="px-2 py-1 rounded border border-amber-400 text-amber-800" data-match="${r.id}" data-trk="${esc(r.tracking_number)}">Match</button>` : ''}
+                ${r.status === 'ready' ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" target="_blank" rel="noopener" href="https://sellercentral.amazon.co.uk/manage/returns/mfn?~return_status=PendingLabel"><i class="fas fa-up-right-from-square mr-1"></i>Amazon</a> <button class="px-2 py-1 rounded bg-emerald-700 text-white" data-up="${r.id}">Saved on Amazon</button>` : ''}
+                ${r.status === 'requested' ? ` <button class="px-2 py-1 rounded border border-slate-300" data-cancel="${r.id}" title="The label was not made after all">Cancel request</button>` : ''}
+                ${isManager && !['uploaded', 'requested'].includes(r.status) ? ` <button class="px-2 py-1 rounded border border-red-300 text-red-700" data-void="${r.id}" title="Wrong or duplicate label. Nothing is cancelled at Royal Mail.">Void</button>` : ''}
+              </td>
+            </tr>` }).join('') : `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500">${lview === 'todo' ? 'Nothing waiting. Start with Request label for each Amazon return showing “Pending label”.' : 'No labels.'}</td></tr>`}</tbody></table>
+        </div>
+        <p class="text-xs text-slate-400 mt-2">One return at a time, one live label per order (a replacement voids the old one here). Amazon form: "I will provide a prepaid postage label" → Upload label (the PNG) → Carrier <b>Royal Mail</b> → Tracking ID → Return label cost <b>4.00</b> → Save. Then press <b>Saved on Amazon</b> here.</p>
+      </section>`
+    const reload = () => renderLabels()
+    app.querySelectorAll('[data-lview]').forEach((b) => (b.onclick = () => { lview = b.dataset.lview; reload() }))
+    app.querySelectorAll('[data-copy]').forEach((b) => (b.onclick = () => { navigator.clipboard.writeText(b.dataset.copy); toast('Copied') }))
+    app.querySelectorAll('[data-up]').forEach((b) => (b.onclick = async () => { try { await axios.post(`/api/return-labels/${b.dataset.up}/uploaded`, { via: 'staff' }); toast('Marked as saved on Amazon'); reload() } catch (e) { err(e) } }))
+    app.querySelectorAll('[data-void]').forEach((b) => (b.onclick = async () => { if (!confirm('Void this label? Nothing is cancelled at Royal Mail.')) return; try { await axios.post(`/api/return-labels/${b.dataset.void}/void`); reload() } catch (e) { err(e) } }))
+    app.querySelectorAll('[data-match]').forEach((b) => (b.onclick = async () => {
+      const order = (prompt(`Amazon order number for label ${b.dataset.trk}:`) || '').trim()
+      if (!order) return
+      try {
+        let png = null
+        const row = rows.find((x) => String(x.id) === b.dataset.match)
+        if (row && !row.has_png && row.has_pdf) png = (await readLabelPdf(await (await fetch(`/api/return-labels/${row.id}/pdf`)).arrayBuffer())).png
+        const { data: m } = await axios.post(`/api/return-labels/${b.dataset.match}/match`, { order_id: order, png })
+        toast(m.status === 'ready' ? 'Matched — Return tracking filled' : m.problem, m.status === 'ready' ? 'ok' : 'err'); reload()
+      } catch (e) { err(e) }
+    }))
+    app.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => { if (!confirm('Cancel this label request? Only do this if no label was made on the Royal Mail portal.')) return; try { await axios.post(`/api/return-labels/${b.dataset.cancel}/cancel`); reload() } catch (e) { err(e) } }))
+    document.getElementById('rl-req').onclick = async () => {
+      const order = (prompt('Amazon order number for the return (e.g. 204-4119044-0651506):') || '').trim()
+      if (!order) return
+      const send = (replace) => axios.post('/api/return-labels/request', { order_id: order, replace })
+      try {
+        let r
+        try { ({ data: r } = await send(false)) } catch (e) {
+          if (!e.response?.data?.can_replace) throw e
+          if (!confirm(`${e.response.data.error}.\n\nMake a replacement label? The old one is voided in ReplyIQ (Royal Mail only charges for labels that are scanned).`)) return
+          ;({ data: r } = await send(true))
+        }
+        toast(r.warning || 'Requested — now make the label on the Royal Mail portal, then press Check mail now', r.warning ? 'err' : 'ok'); reload()
+      } catch (e) { err(e) }
+    }
+    // Check mail now: collects label emails; while a requested label is still missing, tries again every 30 s for up to 5 minutes.
+    document.getElementById('rl-mail').onclick = async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true
+      const started = Date.now(); let found = 0
+      try {
+        for (;;) {
+          const { data: r } = await axios.post('/api/return-labels/check-mail'); found += r.stored
+          if (r.stored || !r.waiting || Date.now() - started > 5 * 60_000 || !document.body.contains(btn)) break
+          btn.innerHTML = `<i class="fas fa-spinner fa-spin mr-1"></i>Waiting for Royal Mail email… ${Math.round((Date.now() - started) / 1000)}s`
+          await new Promise((res) => setTimeout(res, 30_000))
+        }
+        toast(found ? `${found} new label${found === 1 ? '' : 's'} found` : 'No new label email yet', found ? 'ok' : 'err'); reload()
+      } catch (e) { err(e); btn.disabled = false }
+    }
+    const fileIn = document.getElementById('rl-file')
+    document.getElementById('rl-upload').onclick = () => fileIn.click()
+    fileIn.onchange = async () => {
+      const f = fileIn.files[0]; if (!f) return
+      try {
+        const data = await blobToB64(f)
+        let tracking = (f.name.match(/[A-Z]{2}\d{9}GB/i) || [])[0] || prompt('Tracking number on this label (e.g. XF744948407GB):') || ''
+        let order = (f.name.match(ORDER_RE) || [])[1] || ''
+        if (/png$/i.test(f.type) && !order) order = (prompt('Amazon order number for this label:') || '').trim()
+        const { data: r } = await axios.post('/api/return-labels/upload', { filename: f.name, data, tracking, order_id: order })
+        toast(r.status === 'ready' ? 'Label added and matched' : 'Label added'); reload()
+      } catch (e) { err(e) } finally { fileIn.value = '' }
+    }
+    // Read any new labels now (order number + PNG), then refresh once.
+    if (rows.some((r) => r.status === 'new' && r.has_pdf)) processNew(rows, reload)
+  }
+
   // ───────── Dashboard strip (needs-attention lines) ─────────
   async function dashboardLines() {
     try {
@@ -505,5 +660,5 @@ window.RiqReturns = function (h) {
     } catch { return [] }
   }
 
-  return { renderDesk, renderReturn, renderNotices, renderRefunds, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
+  return { renderDesk, renderReturn, renderNotices, renderRefunds, renderLabels, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
 }
