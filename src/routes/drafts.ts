@@ -119,6 +119,39 @@ draftsApi.post('/cases/:id/drafts', async (c) => {
   }
 })
 
+// POST /api/cases/:id/drafts/preview {mode?, before?} → manager only. Generates a draft with the current policy and returns it
+// WITHOUT saving anything (no draft row, nothing sent). `before` (ISO time) drafts as if only the messages before then existed,
+// so a new policy can be compared with a reply staff already sent (30 Nov 2026: crisp-reply comparison).
+draftsApi.post('/cases/:id/drafts/preview', requireManager, async (c) => {
+  const caseId = Number(c.req.param('id'))
+  if (!Number.isInteger(caseId)) return c.json({ error: 'Invalid id' }, 400)
+  const body = (await c.req.json().catch(() => ({}))) as { mode?: string; before?: string }
+  const mode: DraftMode = DRAFT_MODES.includes(body.mode as DraftMode) ? (body.mode as DraftMode) : 'customer'
+  const before = body.before && !isNaN(Date.parse(body.before)) ? new Date(body.before) : new Date(Date.now() + 86400_000)
+  const sql = getDb(c.env)
+  try {
+    const [kase] = await sql<CaseRow[]>`SELECT * FROM cases WHERE id = ${caseId}`
+    if (!kase) return c.json({ error: 'Case not found' }, 404)
+    const messages = await sql<MessageRow[]>`SELECT m.direction, m.body, m.sent_at, m.sender, m.kind, m.id FROM messages m
+      WHERE m.case_id = ${caseId} AND m.sent_at < ${before} AND NOT EXISTS (SELECT 1 FROM amazon_events e WHERE e.id = m.event_id AND e.kind = 'refund_initiated') AND m.sender IS DISTINCT FROM 'Amazon Refund'
+      ORDER BY m.sent_at ASC`
+    const atts = await sql<{ message_id: number; filename: string; mime_type: string; size_bytes: number }[]>`SELECT message_id, filename, mime_type, size_bytes FROM attachments WHERE case_id = ${caseId}`.catch(() => [] as any[])
+    for (const m of messages as any[]) m.attachments = atts.filter((a) => a.message_id === m.id)
+    const events = await sql<EventRow[]>`
+      SELECT kind, status, amount, currency, received_at, deadline_at, return_reason, customer_comment, authorisation, policy_check, item_description
+      FROM amazon_events WHERE case_id = ${caseId} AND kind <> 'refund_initiated' AND received_at < ${before} ORDER BY received_at ASC`
+    if (!messages.some((m) => m.direction === 'inbound' && m.kind !== 'event')) return c.json({ error: 'No customer message before that time' }, 400)
+    const kbRules = await loadActiveRules(sql, mode)
+    const promptVersion = await loadCurrentPrompt(sql)
+    const { result } = await generateDraft(c.env, kase, messages, { events, mode, kbRules, customPrompt: promptVersion?.body })
+    const findings = serverChecks(result.draft, kase, mode)
+    return c.json({ preview: true, saved: false, draft: result.draft, staff_notes: result.staff_notes, lane: result.lane, model: result.model ?? MODEL,
+      server_findings: findings, messages_used: messages.length })
+  } finally {
+    await sql.end()
+  }
+})
+
 // POST /api/cases/:id/drafts/manual {text?} → a reply written by a member of staff (no AI). Starts from the greeting and sign-off
 // when no text is given. Same server checks, manager rules and send gates as an AI draft; tree = 'staff written'.
 draftsApi.post('/cases/:id/drafts/manual', async (c) => {
