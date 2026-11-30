@@ -16,6 +16,7 @@ import { shopifyApi } from './routes/shopify'
 import { invoicesApi } from './routes/invoices'
 import { returnsApi } from './routes/returns'
 import { refundsApi } from './routes/refunds'
+import { returnLabelsApi, publicLabel } from './routes/returnLabels'
 import { dailyRefundCheck, isSevenAmLondon, alreadyRanToday } from './returns/refunds'
 import { syncCarrierMail, prepareDueDrafts } from './carrier/service'
 import { runSync } from './sync'
@@ -46,7 +47,8 @@ app.use('*', async (c, next) => {
     "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com",
     "font-src 'self' data: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.gstatic.com",
     "img-src 'self' data: blob:",
-    "connect-src 'self'",
+    "connect-src 'self' https://cdn.jsdelivr.net", // pdf.js font/cmap data for Return labels
+    "worker-src 'self' blob: https://cdn.jsdelivr.net", // pdf.js worker (Return labels)
     "frame-src 'self' blob: data:",
     "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
   ].join('; '))
@@ -102,6 +104,8 @@ app.get('/setup', async (c) => {
   return c.html(setupPage())
 })
 app.route('/api/auth', authPublic)
+// Return label image for Seller Central's upload box (random 7-day token; CORS open to sellercentral.amazon.co.uk only).
+app.get('/label/:token', publicLabel)
 
 // Gmail OAuth callback (public URL; validated via one-time state tied to a logged-in manager)
 app.route('/', gmailCallback)
@@ -119,6 +123,7 @@ app.route('/api', spapiApi) // /cases/:id/fetch-order, /cases/:id/review-request
 app.route('/api/events', eventsApi) // A-to-Z / Returns / Chargebacks trackers
 app.route('/api/returns', returnsApi) // Physical returns desk (Part 1)
 app.route('/api/refunds', refundsApi) // Refunds without return (Part 2)
+app.route('/api/return-labels', returnLabelsApi) // Royal Mail return labels for Amazon returns (migration 0031)
 app.route('/api/messages', messagesApi) // tone override
 app.route('/api/kb', kbApi) // knowledge base rules for the drafting model
 app.route('/api/prompt', promptApi) // custom system prompt (manager only)
@@ -161,6 +166,7 @@ app.get('/api/settings/migrations', async (c) => {
       ['0026_security', 'table', 'security_log'], ['0027_auto_replies', 'table', 'auto_replies'], ['0028_auto_reply_timing', 'column', 'auto_replies', 'send_after'],
       ['0029_shopify', 'table', 'shopify_actions'],
       ['0030_carrier_kpis', 'column', 'carrier_cases', 'order_id_requested_at'],
+      ['0031_return_labels', 'table', 'return_labels'],
     ]
     const tables = new Set((await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`).map((r: any) => r.table_name))
     const cols = new Set((await sql`SELECT table_name || '.' || column_name AS k FROM information_schema.columns WHERE table_schema = 'public'`).map((r: any) => r.k))

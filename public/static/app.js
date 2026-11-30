@@ -98,6 +98,7 @@
     else if (rm && returnsUI) returnsUI.renderReturn(Number(rm[1]))
     else if (p === '/returns/notices' && returnsUI) returnsUI.renderNotices()
     else if (p === '/returns/refunds' && returnsUI) returnsUI.renderRefunds()
+    else if (p === '/returns/labels' && returnsUI) returnsUI.renderLabels()
     else if (p === '/returns/import' && returnsUI) returnsUI.renderImport()
     else if (p === '/returns/reports' && returnsUI) returnsUI.renderReports()
     else if (p.startsWith('/returns')) renderTracker('return')
