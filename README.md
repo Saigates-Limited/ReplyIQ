@@ -544,3 +544,25 @@ value (no DB change — the column has no CHECK). Bulk "Set status…" and the c
 - Status changes on the parcel page are now logged as `carrier_messages.kind = 'status_change'` (with `extracted.to`) so the report can time them.
 - **Fix:** "Add parcel" sent `royal_mail`, which `normaliseCarrier` read as *Other carrier* (no Royal Mail address on the investigation email). Now Royal Mail.
 - **Tests:** `npm run test:unit` (incl. `tests/carrier_kpis.test.ts`); `node tests/run-e2e.mjs tests/carrier_kpis.e2e.ts` against a throwaway DB with schema + all migrations.
+
+## Return labels for Amazon "Pending label" returns (LIVE 2026-11-30)
+**Migration:** `db/migrations/0031_return_labels.sql` — run in Supabase 30 Nov 2026 (additive, safe to re-run; row-level security on, so the table is not readable through Supabase's public API — ReplyIQ connects as the owner). PR #6.
+
+Phones are Hazmat returns on Amazon UK, so Amazon gives no label: each return waits in Seller Central as **Pending label** until we upload our own Royal Mail **Tracked 48 Returns** label (500 g, Return label cost always **£4.00**). Royal Mail only charges for labels that are scanned.
+
+**One process per return, run end to end, one return at a time** (no timed email checks — nothing runs on the cron):
+1. **Request label** (Returns → Return labels) with the Amazon order number → row with status `requested`.
+2. Make the label on the Saisales.co.uk Royal Mail returns portal (`royalmail.com/track-my-return#/details/7129`), email **saigateslimited@gmail.com**. (Later: Click & Drop API, migration 0022, waiting for the key from MD.)
+3. **Check mail now** — collects "Your Royal Mail Tracked Returns label" emails from the enabled mailboxes (3-day lookback). While a request is still waiting it retries every 30 s for up to 5 minutes. A request with no email after **15 minutes** shows in red on To do until it is sorted.
+4. The screen reads the order number from the PDF (pdf.js in the browser; the PDF text is CID-encoded), crops the label to a PNG, matches the open return and fills **Return tracking** if it is empty. The request row is replaced by the label (who requested it and when are kept). No open return, or a return that already has a different tracking number → `unmatched` with the reason; nothing is overwritten.
+5. Upload on the Amazon return: "I will provide a prepaid postage label" → the PNG → Carrier **Royal Mail** → Tracking ID → cost **4.00** → Save. The PNG is served at `GET /label/<token>` (48-hex token, 7 days, CORS only for `sellercentral.amazon.co.uk`) so Claude can attach it in Seller Central; staff can download the PNG instead.
+6. **Saved on Amazon** (`uploaded`, with who and whether staff or Claude did it).
+
+- **One live label per order.** A second request asks "Make a replacement label?"; yes voids the earlier request/label in ReplyIQ (nothing is cancelled at Royal Mail), clears its tracking from the return, and warns if the old label was already saved on Amazon (upload the new one there too).
+- Other actions: **Upload label file** (PDF or PNG; the manual route), PNG/PDF download, **Match** (type the order), **Cancel request** (label not made after all), **Void** (managers; not for labels saved on Amazon).
+- Views: To do (requested, new, ready, unmatched) · Saved on Amazon (30 days) · All. The Returns "Return labels" tab badge counts To do.
+- Labels customers make themselves from a returns link go to the customer's own email, so ReplyIQ only sees them if Royal Mail also emails a copy to a connected mailbox.
+- **API** (`/api/return-labels`, staff session): `GET /?view=todo|uploaded|all`, `GET /summary`, `POST /request {order_id, replace?}`, `POST /check-mail`, `POST /upload {filename, data, tracking?, order_id?}`, `GET /:id/pdf|png`, `POST /:id/match {order_id, png?}`, `POST /:id/uploaded {via}`, `POST /:id/cancel`, `POST /:id/void` (manager). Public: `GET /label/:token`.
+- Code: `src/returns/labels.ts`, `src/routes/returnLabels.ts`, `public/static/returns.js` (`renderLabels`). CSP adds `worker-src 'self' blob: https://cdn.jsdelivr.net` for pdf.js.
+- **Tests:** `npm run test:unit` (incl. `tests/return_labels.test.ts`); `tests/return_labels.itest.ts` against a throwaway DB with schema + migrations (`DATABASE_URL=… npx tsx tests/return_labels.itest.ts`).
+- Staff guide: Claude Doc "SOP – Recording return tracking numbers in ReplyIQ" (Kuldeep); Claude skill `amazon-return-labels`.
