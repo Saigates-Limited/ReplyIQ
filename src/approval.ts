@@ -20,8 +20,7 @@ export function decideManager(result: { needs_manager: boolean; urgency: string 
   if (kase.a_to_z_open === true) reasons.push('A-to-Z claim open')
   if (kase.chargeback_open === true) reasons.push('chargeback open')
   if (legal) reasons.push('customer mentions legal/A-to-Z/chargeback')
-  if (batterySafety) reasons.push('swollen/hot/burning battery')
-  if (kase.battery_flag === true) reasons.push('battery/heat flag on order')
+  // Battery/heat cases: urgent, but not a manager reason (Sagar, 1 Dec 2026). The safety wording check still applies.
   if (findings.some((f) => f.rule === 'refund_over_15')) reasons.push('refund above £15')
   if (mode !== 'customer') reasons.push('statement to Amazon / Seller Central')
   if (result.needs_manager && !reasons.length) reasons.push('flagged by model')
@@ -88,14 +87,13 @@ export function evaluateRoutine(i: RoutineInput): Eligibility {
   // 2. needs_manager is false (stored flag AND a fresh recompute from the live case + thread)
   if (i.draft.needs_manager === true) add(`Marked needs-manager${i.draft.needs_manager_reason ? ` (${i.draft.needs_manager_reason})` : ''}`)
   const decided = decideManager({ needs_manager: false, urgency: 'normal' }, i.kase, i.inbound, findings, mode)
-  const covered = new Set(['A-to-Z claim open', 'chargeback open', 'battery/heat flag on order'])
+  const covered = new Set(['A-to-Z claim open', 'chargeback open'])
   if (decided.needsManager) for (const r of decided.reasons) if (!covered.has(r) && !(mode !== 'customer' && r === 'statement to Amazon / Seller Central')) add(`Needs a manager: ${r}`)
-  // 3. no open A-to-Z, no open chargeback, no battery_flag (case flags AND the open Amazon notices)
+  // 3. no open A-to-Z, no open chargeback (case flags AND the open Amazon notices). Battery/heat no longer blocks (1 Dec 2026).
   if (i.kase.a_to_z_open === true) add('A-to-Z claim open on this case')
   if (i.openAtozEvents) add('An A-to-Z claim from Amazon is still open on this order')
   if (i.kase.chargeback_open === true) add('Chargeback open on this case')
   if (i.openChargebackEvents) add('A chargeback from Amazon is still open on this order')
-  if (i.kase.battery_flag === true) add('Battery / heat flag on this order')
 
   return {
     eligible: reasons.length === 0, reasons, findings,

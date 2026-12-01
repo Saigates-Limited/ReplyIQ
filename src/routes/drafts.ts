@@ -259,7 +259,11 @@ draftsApi.patch('/drafts/:id', async (c) => {
     const serverFail = open.some((f) => f.severity === 'fail')
     // "Refund above £15" is the one manager reason that comes from these checks. If the edited text no longer offers one
     // (or the context check cleared it) and it was the only reason, the draft no longer needs a manager.
-    const dropRefundReason = existing.needs_manager && String(existing.needs_manager_reason || '').trim() === 'refund above £15' && !open.some((f) => f.rule === 'refund_over_15')
+    // Battery/heat reasons stopped being manager reasons on 1 Dec 2026; drafts made before that are cleared on their next edit.
+    const RETIRED = new Set(['swollen/hot/burning battery', 'battery/heat flag on order'])
+    const left = String(existing.needs_manager_reason || '').split(';').map((x) => x.trim()).filter((x) => x && !RETIRED.has(x)
+      && !(x === 'refund above £15' && !open.some((f) => f.rule === 'refund_over_15')))
+    const dropRefundReason = existing.needs_manager && !left.length && String(existing.needs_manager_reason || '').trim() !== '' && !/flagged by model/.test(String(existing.needs_manager_reason))
     // Editing an approved draft un-approves it — approval must be re-given on the final text.
     await sql`
       UPDATE drafts SET draft_text = ${text}, staff_notes = ${notes}, server_findings = ${sql.json(findings as any)},

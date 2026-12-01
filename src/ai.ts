@@ -75,7 +75,7 @@ State: what was ordered, dispatch/delivery with carrier and tracking (use [TRACK
 No greeting to the customer, no sign-off to the customer. Plain text, under 250 words. Set needs_manager to true. Put any missing facts the agent must fill in under staff_notes.`,
   seller_central_return: `MODE: RETURN REQUEST HANDLING (for pasting into Seller Central / internal handling notes — NOT an email to the customer).
 Using the return reason and comment in AMAZON EVENTS, write: (1) a one-paragraph note for Seller Central authorising or commenting on the return, and (2) under staff_notes the internal checklist (expected condition, inspection points, refund timing).
-If the case input shows battery_flag = yes or the return reason mentions heat/overheating/swelling, apply the Safety rule: the customer must be told to avoid using and charging the phone, the return goes through our Royal Mail portal, set needs_manager true and urgency high.
+If the case input shows battery_flag = yes or the return reason mentions heat/overheating/swelling, apply the Safety rule: the customer must be told to avoid using and charging the phone, the return goes through our Royal Mail portal, set urgency high. A battery/heat case does not by itself need a manager.
 Plain text. No invented facts.`,
   chargeback_evidence: `MODE: CHARGEBACK EVIDENCE (a representation to Amazon for a card chargeback — NOT an email to the customer).
 Write a factual evidence statement in this order: order shipped (yes/no), ship date, carrier, tracking number and proof of delivery, our policy that applies, the return address we gave, and a summary of the customer contact from the ORDER TIMELINE.
@@ -269,10 +269,9 @@ export async function generateDraft(
   }
   if (!result.draft) throw new Error('Model returned an empty draft')
   if (mode !== 'customer') result.needs_manager = true // Seller Central / Amazon statements always need a manager
-  if (kase.battery_flag === true) {
-    result.needs_manager = true
-    result.urgency = 'high'
-  }
+  // Battery/heat cases are urgent, but no longer need a manager on that ground alone (Sagar, 1 Dec 2026).
+  // The safety check (safety_stop_using) still fails a reply that doesn't tell the customer to stop using and charging it.
+  if (kase.battery_flag === true) result.urgency = 'high'
   return { result, payload, mode, kbRuleIds: kbRules.map((r) => r.id), systemPrompt: systemMsg }
 }
 
