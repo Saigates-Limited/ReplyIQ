@@ -214,7 +214,7 @@ export function countdown(uploadedAt: Date, now = new Date()) {
 
 /** SQL for the countdown list: saved on Amazon, no scan seen, not closed, phone not received. */
 export const COUNTDOWN_WHERE = `l.status = 'uploaded' AND l.first_scan_at IS NULL AND l.amazon_closed_at IS NULL
-  AND (r.id IS NULL OR r.status = 'expected')`
+  AND (r.id IS NULL OR r.status IN ('label_needed','expected'))`
 
 export async function recordTrackingCheck(sql: Sql, labelId: number, userId: number, result: 'moving' | 'no_update', note: string | null) {
   const [r] = await sql`UPDATE return_labels SET tracking_checked_at = now(), tracking_checked_by = ${userId}, tracking_note = ${note},
