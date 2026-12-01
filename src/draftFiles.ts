@@ -35,7 +35,7 @@ export async function currentDraftId(sql: Sql, caseId: number): Promise<number |
 }
 
 /** Add one file to the case (on its current draft if there is one). Enforces Amazon's limits across all waiting files. */
-export async function addCaseFile(sql: Sql, caseId: number, userId: number, input: unknown): Promise<{ ok: true; id: number; draft_id: number | null } | { ok: false; error: string; status: number }> {
+export async function addCaseFile(sql: Sql, caseId: number, userId: number | null, input: unknown): Promise<{ ok: true; id: number; draft_id: number | null } | { ok: false; error: string; status: number }> {
   if (!(await hasDraftFiles(sql))) return { ok: false, error: `Attaching files needs ${MIGRATION_0024} to be run in Supabase.`, status: 503 }
   const one = parseOutgoingAttachments([input])
   if ('error' in one) return { ok: false, error: one.error, status: 400 }

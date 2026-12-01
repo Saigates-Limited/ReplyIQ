@@ -543,7 +543,17 @@ window.RiqReturns = function (h) {
     if (n) onDone()
   }
 
-  const LSTATUS = { requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'] }
+  // Used by the "Return label" button on a reply: collect label emails, then read and match any new ones (pdf.js, here).
+  async function collectLabels() {
+    const { data: mail } = await axios.post('/api/return-labels/check-mail')
+    const { data } = await axios.get('/api/return-labels', { params: { view: 'todo' } })
+    let n = 0
+    await processNew(data.rows, () => {}).catch(() => {})
+    n = data.rows.filter((x) => x.status === 'new').length
+    return { stored: mail.stored, processed: n }
+  }
+
+  const LSTATUS = { requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'], attached: ['Sent with the reply (no Amazon return)', 'bg-emerald-100 text-emerald-800'] }
   const LVIEWS = [['todo', 'To do'], ['uploaded', 'Saved on Amazon (30 days)'], ['all', 'All']]
   let lview = 'todo'
   async function renderLabels() {
@@ -660,5 +670,5 @@ window.RiqReturns = function (h) {
     } catch { return [] }
   }
 
-  return { renderDesk, renderReturn, renderNotices, renderRefunds, renderLabels, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
+  return { collectLabels, renderDesk, renderReturn, renderNotices, renderRefunds, renderLabels, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
 }

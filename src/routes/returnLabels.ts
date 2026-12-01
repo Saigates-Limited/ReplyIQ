@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
 import { listConnections, GmailQuotaError } from '../gmail'
-import { syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, matchLabel, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
+import { syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
 
 export const returnLabelsApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
 const SELLER_CENTRAL = 'https://sellercentral.amazon.co.uk'
@@ -17,7 +17,7 @@ const COLS = `l.requested_at, (l.status = 'requested' AND l.requested_at < now()
   l.uploaded_at, l.uploaded_via, (l.pdf_bytes IS NOT NULL) AS has_pdf, (l.png_bytes IS NOT NULL) AS has_png,
   CASE WHEN l.png_bytes IS NOT NULL AND l.token_expires_at > now() THEN l.public_token END AS public_token,
   r.status AS return_status, r.sku, k.case_ref, u.name AS uploaded_by_name`
-const FROM = `FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id LEFT JOIN cases k ON k.id = r.case_id LEFT JOIN users u ON u.id = l.uploaded_by`
+const FROM = `FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id LEFT JOIN cases k ON k.id = COALESCE(r.case_id, l.attach_case_id) LEFT JOIN users u ON u.id = l.uploaded_by`
 
 // GET /api/return-labels?view=todo|uploaded|all
 returnLabelsApi.get('/', async (c) => {
@@ -46,10 +46,44 @@ returnLabelsApi.post('/request', async (c) => {
   const b = (await c.req.json().catch(() => ({}))) as any
   const order = String(b.order_id ?? '').trim()
   if (!ORDER.test(order)) return c.json({ error: 'Order number must look like 123-1234567-1234567' }, 422)
+  const caseId = Number.isInteger(b.case_id) ? Number(b.case_id) : null
   const sql = getDb(c.env)
-  try { return c.json(await requestLabel(sql, order, c.get('user').id, { replace: b.replace === true }), 201) }
+  try {
+    if (caseId) {
+      const [k] = await sql`SELECT order_id FROM cases WHERE id = ${caseId}`
+      if (!k) return c.json({ error: 'Case not found' }, 404)
+      if (k.order_id !== order) return c.json({ error: `This case is for order ${k.order_id ?? '(none)'}, not ${order}` }, 422)
+    }
+    return c.json(await requestLabel(sql, order, c.get('user').id, { replace: b.replace === true, caseId }), 201)
+  }
   catch (e: any) { if (missing(e)) return needMigration(c); if (e?.status === 409) return c.json({ error: e.message, id: e.id, existing: e.existing, can_replace: true }, 409); throw e }
   finally { await sql.end() }
+})
+
+// GET /api/return-labels/for-case/:caseId — the label state for the case's order (the "Return label" button on a reply).
+returnLabelsApi.get('/for-case/:caseId{[0-9]+}', async (c) => {
+  const sql = getDb(c.env)
+  try {
+    const [k] = await sql`SELECT id, order_id FROM cases WHERE id = ${Number(c.req.param('caseId'))}`
+    if (!k) return c.json({ error: 'Case not found' }, 404)
+    if (!k.order_id || !ORDER.test(k.order_id)) return c.json({ order_id: k.order_id, labels: [], no_order: true })
+    const labels = await sql.unsafe(`SELECT ${COLS}, l.attach_case_id, l.attached_at ${FROM} WHERE l.order_id = $1 AND l.status <> 'void' ORDER BY l.id DESC`, [k.order_id])
+    return c.json({ order_id: k.order_id, labels })
+  } catch (e) { if (missing(e)) return needMigration(c); throw e } finally { await sql.end() }
+})
+
+// POST /api/return-labels/:id/attach {case_id} — put an existing label's PDF on the case's reply.
+returnLabelsApi.post('/:id{[0-9]+}/attach', async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  if (!Number.isInteger(b.case_id)) return c.json({ error: 'case_id is required' }, 422)
+  const sql = getDb(c.env)
+  try {
+    const [l] = await sql`SELECT l.order_id, k.order_id AS case_order FROM return_labels l, cases k WHERE l.id = ${Number(c.req.param('id'))} AND k.id = ${b.case_id} AND l.status NOT IN ('void','requested')`
+    if (!l) return c.json({ error: 'Label or case not found' }, 404)
+    if (l.order_id && l.case_order && l.order_id !== l.case_order) return c.json({ error: `That label is for order ${l.order_id}, this case is ${l.case_order}` }, 422)
+    const r = await attachLabelToCase(sql, Number(c.req.param('id')), b.case_id, c.get('user').id)
+    return r.ok ? c.json({ ok: true }) : c.json({ error: r.error }, 422)
+  } finally { await sql.end() }
 })
 
 // POST /api/return-labels/:id/cancel — the label was not made after all (only an open request; anyone can cancel).

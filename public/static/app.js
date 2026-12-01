@@ -907,9 +907,11 @@
           ${locked ? '' : '<button id="revise-toggle" class="hover:text-slate-800"><i class="fas fa-wand-magic-sparkles mr-1"></i>Ask AI to change</button>'}
           <button id="copy-draft-btn" class="hover:text-slate-800"><i class="far fa-copy mr-1"></i>Copy</button>
           ${!locked && isGmailReply ? '<button id="attach-btn" class="hover:text-slate-800" title="PDF, JPG, PNG or XML · up to 5 files · 10 MB in total"><i class="fas fa-paperclip mr-1"></i>Attach file</button><input id="attach-input" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.xml,application/pdf,image/jpeg,image/png" class="hidden">' : ''}
+          ${!locked && isGmailReply && /^\d{3}-\d{7}-\d{7}$/.test(kase.order_id || '') ? '<button id="label-btn" class="hover:text-slate-800" title="Make a Royal Mail Tracked Returns label for this order and attach it to this reply"><i class="fas fa-tag mr-1"></i>Return label</button>' : ''}
           <span id="draft-save-indicator"></span>
         </div>
         <div id="attach-list" class="mt-1 flex flex-wrap gap-1.5"></div>
+        <div id="label-panel" class="hidden mt-2 rounded-md border border-violet-200 bg-violet-50/60 p-2 text-sm text-violet-950"></div>
         ${locked ? '' : `
         <div id="revise-panel" class="hidden mt-2 rounded-md border border-indigo-200 bg-indigo-50/60 p-2">
           <textarea id="revise-text" class="field-input text-sm mt-0" rows="2" placeholder="What should change? e.g. Shorter. Offer the repair first. Ask for a photo of the screen."></textarea>
@@ -980,6 +982,75 @@
     document.getElementById('attach-btn')?.addEventListener('click', () => attachInput?.click())
     attachInput?.addEventListener('change', () => { addFiles([...attachInput.files]); attachInput.value = '' })
     loadFiles()
+
+    // ── Return label on this reply (1 Dec 2026). Until the Click & Drop API key arrives the label is made on the Royal Mail
+    // returns portal; ReplyIQ then collects the label email, reads it and attaches the PDF here automatically.
+    const PORTAL = 'https://www.royalmail.com/track-my-return#/details/7129'
+    const labelPanel = document.getElementById('label-panel')
+    let labelPoll = null
+    const stopPoll = () => { if (labelPoll) { clearInterval(labelPoll); labelPoll = null } }
+    async function labelState() { const { data } = await axios.get(`/api/return-labels/for-case/${caseId}`); return data }
+    function hintWording() {
+      if (!saysAttached(text.value)) toast('Label attached. Say so in the reply, e.g. "Your prepaid Royal Mail return label is attached."')
+    }
+    async function showLabelPanel() {
+      labelPanel.classList.remove('hidden')
+      labelPanel.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Checking labels for this order…'
+      let st
+      try { st = await labelState() } catch (e) { labelPanel.innerHTML = esc(e.response?.data?.error || e.message); return }
+      const order = st.order_id
+      const onReply = st.labels.find((l) => l.attach_case_id === Number(caseId) && l.status !== 'requested' && files.some((f) => f.filename.includes(l.tracking_number)))
+      const waiting = st.labels.find((l) => l.status === 'requested')
+      const existing = st.labels.find((l) => l.status !== 'requested' && l.has_pdf)
+      const close = '<button data-lp="close" class="ml-2 text-xs text-violet-700 underline">Close</button>'
+      if (onReply) {
+        stopPoll()
+        labelPanel.innerHTML = `<i class="fas fa-circle-check text-emerald-600 mr-1"></i>Label <b>${esc(onReply.tracking_number)}</b> is attached to this reply.${close}`
+      } else if (waiting) {
+        labelPanel.innerHTML = `<div class="font-medium mb-1"><i class="fas fa-hourglass-half mr-1"></i>Label requested for ${esc(order)} ${waiting.overdue ? '<span class="text-red-700">(over 15 minutes, no label email yet)</span>' : ''}</div>
+          <ol class="list-decimal ml-5 text-xs space-y-0.5">
+            <li>Make the label on the <a href="${PORTAL}" target="_blank" rel="noopener" class="underline">Royal Mail returns portal</a>: Order number <b class="select-all">${esc(order)}</b>, the customer's name and address, email <b class="select-all">saigateslimited@gmail.com</b>.</li>
+            <li>ReplyIQ checks the mailbox ${labelPoll ? '<b>now, every 30 seconds</b>' : 'when you press Check now'} and attaches the label here when it arrives.</li></ol>
+          <div class="mt-2 flex gap-2"><button data-lp="check" class="px-2 py-1 rounded bg-violet-700 text-white text-xs"><i class="fas fa-rotate mr-1"></i>Check now</button>
+          <button data-lp="cancel" data-id="${waiting.id}" class="px-2 py-1 rounded border border-violet-300 text-xs">Cancel request</button>${close}</div>`
+      } else if (existing) {
+        labelPanel.innerHTML = `<div>Order ${esc(order)} already has label <b>${esc(existing.tracking_number)}</b> (${esc(existing.status === 'uploaded' ? 'saved on Amazon' : existing.status)}).</div>
+          <div class="mt-2 flex gap-2"><button data-lp="attach" data-id="${existing.id}" class="px-2 py-1 rounded bg-violet-700 text-white text-xs"><i class="fas fa-paperclip mr-1"></i>Attach it to this reply</button>
+          <button data-lp="request" data-replace="1" class="px-2 py-1 rounded border border-violet-300 text-xs">Make a new label instead</button>${close}</div>`
+      } else {
+        labelPanel.innerHTML = `<div>Make a Royal Mail Tracked Returns label for <b>${esc(order)}</b> and attach it to this reply.</div>
+          <div class="mt-2 flex gap-2"><button data-lp="request" class="px-2 py-1 rounded bg-violet-700 text-white text-xs"><i class="fas fa-tag mr-1"></i>Request label</button>${close}</div>`
+      }
+      labelPanel.querySelectorAll('[data-lp]').forEach((b) => (b.onclick = () => labelAction(b, order)))
+    }
+    async function checkForLabel(quiet) {
+      try {
+        if (returnsUI?.collectLabels) await returnsUI.collectLabels()
+        await loadFiles()
+        const st = await labelState()
+        const done = st.labels.find((l) => l.attach_case_id === Number(caseId) && l.status !== 'requested')
+        if (done) { stopPoll(); hintWording(); refreshBadges?.() }
+        else if (!quiet) toast('No label email yet')
+        showLabelPanel()
+      } catch (e) { if (!quiet) fail(e) }
+    }
+    async function labelAction(b, order) {
+      const act = b.dataset.lp
+      try {
+        if (act === 'close') { stopPoll(); labelPanel.classList.add('hidden'); return }
+        if (act === 'check') return checkForLabel(false)
+        if (act === 'cancel') { await axios.post(`/api/return-labels/${b.dataset.id}/cancel`); stopPoll(); return showLabelPanel() }
+        if (act === 'attach') { await axios.post(`/api/return-labels/${b.dataset.id}/attach`, { case_id: Number(caseId) }); await loadFiles(); hintWording(); return showLabelPanel() }
+        if (act === 'request') {
+          await axios.post('/api/return-labels/request', { order_id: order, case_id: Number(caseId), replace: !!b.dataset.replace })
+          window.open(PORTAL, '_blank', 'noopener')
+          stopPoll(); let n = 0
+          labelPoll = setInterval(() => { if (++n > 10 || !document.body.contains(labelPanel)) return stopPoll(); checkForLabel(true) }, 30000)
+          return showLabelPanel()
+        }
+      } catch (e) { fail(e) }
+    }
+    document.getElementById('label-btn')?.addEventListener('click', showLabelPanel)
 
     // Server stopped the send for a reason staff must see (already sent / customer wrote again): explain and offer a choice.
     function sendStopped(err, prepare, extra) {

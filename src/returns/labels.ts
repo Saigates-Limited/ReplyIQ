@@ -8,6 +8,7 @@
 //      PNG Amazon needs, then calls matchLabel(): the return for that order gets return_tracking, status = 'ready'.
 //   3. The PNG is served at /label/<token> for Seller Central's upload box; markUploaded() records the Amazon step.
 import type { Bindings, Sql } from '../db'
+import { addCaseFile } from '../draftFiles'
 import { accessToken, gmailBackoffUntil, listThreadIds, getThread, listAttachments, getAttachment, GmailQuotaError, type GmailConnection } from '../gmail'
 
 export const LABEL_FILE_RE = /Tracked_Returns_label_([A-Z]{2}\d{9}GB)\.pdf$/i
@@ -93,7 +94,7 @@ export type RequestResult = { id: number; return_id: number | null; warning: str
  * confuse the Amazon upload and the tracking. So a second request is refused unless `replace` is set: then the earlier
  * request/labels for the order are voided (not cancelled at Royal Mail) and Return tracking is cleared if it was theirs.
  */
-export async function requestLabel(sql: Sql, orderId: string, userId: number, opts: { replace?: boolean } = {}): Promise<RequestResult> {
+export async function requestLabel(sql: Sql, orderId: string, userId: number, opts: { replace?: boolean; caseId?: number | null } = {}): Promise<RequestResult> {
   const live = await sql`SELECT id, status, tracking_number FROM return_labels WHERE order_id = ${orderId} AND status <> 'void' ORDER BY id DESC`
   if (live.length && !opts.replace) {
     const l = live[0]
@@ -112,19 +113,22 @@ export async function requestLabel(sql: Sql, orderId: string, userId: number, op
   const [ret] = await sql`SELECT id, return_tracking FROM returns WHERE order_id = ${orderId} AND archived_at IS NULL AND status <> 'closed'
                           ORDER BY created_at DESC LIMIT 1`
   const warnings = [
-    !ret ? `No open return in ReplyIQ for ${orderId}: the label will need matching by hand` : null,
+    !ret && !opts.caseId ? `No open return in ReplyIQ for ${orderId}: the label will need matching by hand` : null,
     ret?.return_tracking ? `Return #${ret.id} already has tracking ${ret.return_tracking}` : null,
     live.some((x: any) => x.status === 'uploaded') ? 'The old label was already saved on Amazon: upload the new one there too, so Amazon shows the new tracking' : null,
   ].filter(Boolean)
-  const [row] = await sql`INSERT INTO return_labels (order_id, return_id, source, status, requested_at, requested_by, created_by)
-                          VALUES (${orderId}, ${ret?.id ?? null}, 'request', 'requested', now(), ${userId}, ${userId}) RETURNING id`
+  const [row] = opts.caseId
+    ? await sql`INSERT INTO return_labels (order_id, return_id, source, status, requested_at, requested_by, created_by, attach_case_id)
+                VALUES (${orderId}, ${ret?.id ?? null}, 'request', 'requested', now(), ${userId}, ${userId}, ${opts.caseId}) RETURNING id`
+    : await sql`INSERT INTO return_labels (order_id, return_id, source, status, requested_at, requested_by, created_by)
+                VALUES (${orderId}, ${ret?.id ?? null}, 'request', 'requested', now(), ${userId}, ${userId}) RETURNING id`
   return { id: row.id, return_id: ret?.id ?? null, warning: warnings.join('. ') || null, replaced }
 }
 
 /** Requests with no label email after this many minutes are shown in red. */
 export const REQUEST_OVERDUE_MIN = 15
 
-export type MatchResult = { status: 'ready' | 'unmatched'; return_id: number | null; problem: string | null }
+export type MatchResult = { status: 'ready' | 'unmatched' | 'attached'; return_id: number | null; problem: string | null; attached_case_id?: number | null; attach_error?: string | null }
 
 /**
  * Attach a label to the open return for its order and fill Return tracking.
@@ -134,11 +138,15 @@ export type MatchResult = { status: 'ready' | 'unmatched'; return_id: number | n
 export async function matchLabel(sql: Sql, labelId: number, orderId: string, png: Uint8Array | null): Promise<MatchResult> {
   const [lab] = await sql`SELECT id, tracking_number, public_token FROM return_labels WHERE id = ${labelId} AND status NOT IN ('void','requested')`
   if (!lab) throw new Error('Label not found')
+  // Was this label requested from a case's reply? Then it goes on that reply (see attachLabelToCase).
+  const [want] = await sql`SELECT attach_case_id, requested_by FROM return_labels WHERE order_id = ${orderId} AND status = 'requested' AND attach_case_id IS NOT NULL AND id <> ${labelId} LIMIT 1`.catch(() => [] as any[])
+  const caseId: number | null = want?.attach_case_id ?? null
   const [ret] = await sql`SELECT id, return_tracking FROM returns WHERE order_id = ${orderId} AND archived_at IS NULL AND status <> 'closed'
                           ORDER BY created_at DESC LIMIT 1`
   let status: MatchResult['status'] = 'ready'
   let problem: string | null = null
-  if (!ret) { status = 'unmatched'; problem = `No open return in ReplyIQ for order ${orderId}` }
+  if (!ret && caseId) status = 'attached' // warranty return arranged by message: no Amazon return to upload to
+  else if (!ret) { status = 'unmatched'; problem = `No open return in ReplyIQ for order ${orderId}` }
   else if (ret.return_tracking && ret.return_tracking.toUpperCase() !== lab.tracking_number) {
     status = 'unmatched'; problem = `Return #${ret.id} already has tracking ${ret.return_tracking}`
   }
@@ -152,7 +160,25 @@ export async function matchLabel(sql: Sql, labelId: number, orderId: string, png
                           RETURNING requested_at, requested_by`
   if (req) await sql`UPDATE return_labels SET requested_at = ${req.requested_at}, requested_by = ${req.requested_by} WHERE id = ${labelId}`
   if (status === 'ready' && ret) await sql`UPDATE returns SET return_tracking = ${lab.tracking_number}, updated_at = now() WHERE id = ${ret.id} AND (return_tracking IS NULL OR return_tracking = '')`
-  return { status, return_id: ret?.id ?? null, problem }
+  let attach_error: string | null = null
+  if (caseId) {
+    const a = await attachLabelToCase(sql, labelId, caseId, want?.requested_by ?? null)
+    if (!a.ok) attach_error = a.error
+  }
+  return { status, return_id: ret?.id ?? null, problem, attached_case_id: caseId, attach_error }
+}
+
+export const labelFileName = (tracking: string) => `Royal_Mail_return_label_${tracking}.pdf`
+
+/** Put the label PDF on the case's reply (its current unsent draft, or the case until a draft exists). */
+export async function attachLabelToCase(sql: Sql, labelId: number, caseId: number, userId: number | null): Promise<{ ok: true } | { ok: false; error: string }> {
+  const [l] = await sql`SELECT tracking_number, pdf_bytes FROM return_labels WHERE id = ${labelId} AND status <> 'void'`
+  if (!l?.pdf_bytes) return { ok: false, error: 'This label has no PDF stored, so it cannot be attached' }
+  const base64 = Buffer.from(l.pdf_bytes).toString('base64')
+  const r = await addCaseFile(sql, caseId, userId, { filename: labelFileName(l.tracking_number), mime_type: 'application/pdf', base64 })
+  if (!r.ok && r.status !== 409) return { ok: false, error: r.error } // 409 = already attached: fine
+  await sql`UPDATE return_labels SET attach_case_id = ${caseId}, attached_at = now() WHERE id = ${labelId}`
+  return { ok: true }
 }
 
 /** Record that the label was saved on the Amazon return (by staff, or by Claude in the browser). */
