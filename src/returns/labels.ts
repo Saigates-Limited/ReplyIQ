@@ -136,8 +136,14 @@ export type MatchResult = { status: 'ready' | 'unmatched' | 'attached'; return_i
  * - the return already has a different tracking number → 'unmatched' with the reason; nothing is overwritten
  */
 export async function matchLabel(sql: Sql, labelId: number, orderId: string, png: Uint8Array | null): Promise<MatchResult> {
-  const [lab] = await sql`SELECT id, tracking_number, public_token FROM return_labels WHERE id = ${labelId} AND status NOT IN ('void','requested')`
+  const [lab] = await sql`SELECT id, tracking_number, public_token, status, order_id, return_id FROM return_labels WHERE id = ${labelId} AND status NOT IN ('void','requested')`
   if (!lab) throw new Error('Label not found')
+  // A label already saved on Amazon (14-day countdown running) is never reset to 'ready' by a later match.
+  if (lab.status === 'uploaded') {
+    if (lab.order_id && lab.order_id !== orderId) return { status: 'unmatched', return_id: lab.return_id ?? null, problem: `Label ${lab.tracking_number} is already saved on Amazon for order ${lab.order_id}` }
+    if (png) await sql`UPDATE return_labels SET png_bytes = COALESCE(png_bytes, ${Buffer.from(png)}) WHERE id = ${labelId}`
+    return { status: 'ready', return_id: lab.return_id ?? null, problem: null }
+  }
   // Was this label requested from a case's reply? Then it goes on that reply (see attachLabelToCase).
   const [want] = await sql`SELECT attach_case_id, requested_by FROM return_labels WHERE order_id = ${orderId} AND status = 'requested' AND attach_case_id IS NOT NULL AND id <> ${labelId} LIMIT 1`.catch(() => [] as any[])
   const caseId: number | null = want?.attach_case_id ?? null
