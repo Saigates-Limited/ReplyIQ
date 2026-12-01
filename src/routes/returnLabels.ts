@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
 import { listConnections, GmailQuotaError } from '../gmail'
-import { syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
+import { syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, COUNTDOWN_DAYS, COUNTDOWN_WHERE, countdown, recordTrackingCheck, markClosedOnAmazon, backfillUploaded, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
 
 export const returnLabelsApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
 const SELLER_CENTRAL = 'https://sellercentral.amazon.co.uk'
@@ -16,18 +16,20 @@ const needMigration = (c: any) => c.json({ error: 'Run db/migrations/0031_return
 const COLS = `l.requested_at, (l.status = 'requested' AND l.requested_at < now() - make_interval(mins => ${REQUEST_OVERDUE_MIN})) AS overdue, l.id, l.return_id, l.order_id, l.tracking_number, l.carrier, l.cost, l.source, l.status, l.problem, l.created_at, l.matched_at,
   l.uploaded_at, l.uploaded_via, (l.pdf_bytes IS NOT NULL) AS has_pdf, (l.png_bytes IS NOT NULL) AS has_png,
   CASE WHEN l.png_bytes IS NOT NULL AND l.token_expires_at > now() THEN l.public_token END AS public_token,
-  r.status AS return_status, r.sku, k.case_ref, u.name AS uploaded_by_name`
+  r.status AS return_status, r.sku, k.case_ref, u.name AS uploaded_by_name,
+  l.tracking_checked_at, l.tracking_note, l.first_scan_at, l.amazon_closed_at, l.amazon_closed_via`
 const FROM = `FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id LEFT JOIN cases k ON k.id = COALESCE(r.case_id, l.attach_case_id) LEFT JOIN users u ON u.id = l.uploaded_by`
 
 // GET /api/return-labels?view=todo|uploaded|all
 returnLabelsApi.get('/', async (c) => {
   const view = c.req.query('view') || 'todo'
-  const where = view === 'uploaded' ? `l.status = 'uploaded' AND l.uploaded_at > now() - interval '30 days'`
+  const where = view === 'countdown' ? COUNTDOWN_WHERE : view === 'uploaded' ? `l.status = 'uploaded' AND l.uploaded_at > now() - interval '30 days'`
     : view === 'all' ? `l.status <> 'void'` : `l.status IN ('requested','new','ready','unmatched')`
   const sql = getDb(c.env)
   try {
-    const rows = await sql.unsafe(`SELECT ${COLS} ${FROM} WHERE ${where} ORDER BY l.created_at ASC LIMIT 300`)
-    return c.json({ rows, origin: new URL(c.req.url).origin })
+    const rows: any[] = await sql.unsafe(`SELECT ${COLS} ${FROM} WHERE ${where} ORDER BY ${view === 'countdown' ? 'l.uploaded_at' : 'l.created_at'} ASC LIMIT 300`)
+    for (const r of rows) if (r.uploaded_at) Object.assign(r, { countdown: countdown(new Date(r.uploaded_at)) })
+    return c.json({ rows, origin: new URL(c.req.url).origin, countdown_days: COUNTDOWN_DAYS })
   } catch (e) { if (missing(e)) return needMigration(c); throw e } finally { await sql.end() }
 })
 
@@ -37,6 +39,9 @@ returnLabelsApi.get('/summary', async (c) => {
   try {
     const [r] = await sql`SELECT COUNT(*) FILTER (WHERE status = 'requested')::int AS requested, COUNT(*) FILTER (WHERE status = 'new')::int AS new, COUNT(*) FILTER (WHERE status = 'ready')::int AS ready,
                                  COUNT(*) FILTER (WHERE status = 'unmatched')::int AS unmatched FROM return_labels`
+    const open = await sql.unsafe(`SELECT l.uploaded_at FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id WHERE ${COUNTDOWN_WHERE}`).catch(() => [] as any[])
+    r.waiting_scan = open.length
+    r.close_due = open.filter((x: any) => countdown(new Date(x.uploaded_at)).due).length
     return c.json(r)
   } catch (e) { if (missing(e)) return c.json({ requested: 0, new: 0, ready: 0, unmatched: 0, migration_needed: true }); throw e } finally { await sql.end() }
 })
@@ -177,6 +182,37 @@ returnLabelsApi.post('/:id{[0-9]+}/uploaded', async (c) => {
     const ok = await markUploaded(sql, Number(c.req.param('id')), c.get('user').id, b.via === 'claude_browser' ? 'claude_browser' : 'staff')
     return ok ? c.json({ ok: true }) : c.json({ error: 'Only a matched label can be marked as uploaded' }, 409)
   } finally { await sql.end() }
+})
+
+// POST /api/return-labels/:id/tracking {result: 'moving'|'no_update', note?} — what the Royal Mail tracking page showed.
+returnLabelsApi.post('/:id{[0-9]+}/tracking', async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  if (!['moving', 'no_update'].includes(b.result)) return c.json({ error: "result must be 'moving' or 'no_update'" }, 422)
+  const sql = getDb(c.env)
+  try {
+    const ok = await recordTrackingCheck(sql, Number(c.req.param('id')), c.get('user').id, b.result, b.note ? String(b.note).slice(0, 300) : null)
+    return ok ? c.json({ ok: true }) : c.json({ error: 'Only a label saved on Amazon and not closed can be checked' }, 409)
+  } finally { await sql.end() }
+})
+
+// POST /api/return-labels/:id/closed-on-amazon {via} — the return request was closed on Amazon (day 15+, no tracking update).
+returnLabelsApi.post('/:id{[0-9]+}/closed-on-amazon', async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  const sql = getDb(c.env)
+  try {
+    const r = await markClosedOnAmazon(sql, Number(c.req.param('id')), c.get('user').id, b.via === 'claude_browser' ? 'claude_browser' : 'staff')
+    return r.ok ? c.json({ ok: true }) : c.json({ error: r.error }, 409)
+  } finally { await sql.end() }
+})
+
+// POST /api/return-labels/backfill {order_id, tracking, uploaded_on: YYYY-MM-DD} (manager) — labels saved on Amazon before ReplyIQ kept them.
+returnLabelsApi.post('/backfill', requireManager, async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  const order = String(b.order_id ?? '').trim(), tracking = normaliseTracking(b.tracking), on = String(b.uploaded_on ?? '')
+  if (!ORDER.test(order) || !tracking || !/^\d{4}-\d{2}-\d{2}$/.test(on)) return c.json({ error: 'Need order_id, tracking and uploaded_on (YYYY-MM-DD)' }, 422)
+  const sql = getDb(c.env)
+  try { return c.json(await backfillUploaded(sql, order, tracking, on, c.get('user').id)) }
+  catch (e) { if (missing(e)) return needMigration(c); throw e } finally { await sql.end() }
 })
 
 // POST /api/return-labels/:id/void (manager) — wrong or duplicate label. Does not cancel anything at Royal Mail.

@@ -1,6 +1,6 @@
 // Integration (scratch DB with db/schema.sql + migrations): matching a Royal Mail label to its Amazon return.
 const postgres = (await import('postgres')).default
-const { matchLabel, markUploaded, requestLabel } = await import('../src/returns/labels')
+const { matchLabel, markUploaded, requestLabel, recordTrackingCheck, markClosedOnAmazon, backfillUploaded } = await import('../src/returns/labels')
 const sql = process.env.DATABASE_URL ? postgres(process.env.DATABASE_URL, { prepare: false, fetch_types: false }) : postgres({ host: '/var/tmp/pgtest', port: 5499, user: 'postgres', database: 'rl', prepare: false, fetch_types: false })
 let fails = 0
 const eq = (n: string, got: unknown, want: unknown) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) fails++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}: ${JSON.stringify(got)}${ok ? '' : ` want ${JSON.stringify(want)}`}`) }
@@ -55,5 +55,14 @@ eq('new label fills tracking', [(await matchLabel(sql, l7b, '206-7777777-7777777
 // 8. request for an order not in ReplyIQ: allowed, with a warning
 const q8 = await requestLabel(sql, '206-8888888-8888888', u.id)
 eq('no return → warning', [q8.return_id, /No open return/.test(q8.warning!)], [null, true])
+// 9. 14-day rule: backfilled upload on 16 Nov; closing refused before day 15, refused once the parcel moves
+const b9 = await backfillUploaded(sql, '206-9999999-9999999', 'XF744949100GB', '2026-11-16', u.id)
+eq('backfill stored', b9.existing, false)
+eq('close refused on day 10', (await markClosedOnAmazon(sql, b9.id, u.id, 'staff', new Date('2026-11-25T12:00:00Z'))).ok, false)
+eq('no-update check recorded', await recordTrackingCheck(sql, b9.id, u.id, 'no_update', null), true)
+eq('close allowed on day 15', (await markClosedOnAmazon(sql, b9.id, u.id, 'claude_browser', new Date('2026-11-30T09:00:00Z'))).ok, true)
+const b10 = await backfillUploaded(sql, '206-1010101-1010101', 'XF744949111GB', '2026-11-16', u.id)
+await recordTrackingCheck(sql, b10.id, u.id, 'moving', 'Item received at Wolverhampton DO')
+eq('moving parcel cannot be closed', (await markClosedOnAmazon(sql, b10.id, u.id, 'staff', new Date('2026-12-05T09:00:00Z'))).ok, false)
 await sql.end()
 if (fails) { console.log(`${fails} failed`); process.exit(1) } else console.log('all passed')
