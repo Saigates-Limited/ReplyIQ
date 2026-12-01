@@ -8,7 +8,7 @@ window.RiqReturns = function (h) {
   const ymd = (v) => (v ? String(v).slice(0, 10) : '')
   const opt = (map, cur, blank = '— choose —') => `<option value="">${blank}</option>` + Object.entries(map).map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${esc(l)}</option>`).join('')
 
-  const STATUS_CLS = { expected: 'bg-slate-100 text-slate-700', received: 'bg-sky-100 text-sky-800', inspected: 'bg-indigo-100 text-indigo-800', outcome_agreed: 'bg-amber-100 text-amber-800', closed: 'bg-emerald-100 text-emerald-800' }
+  const STATUS_CLS = { label_needed: 'bg-violet-100 text-violet-800', expected: 'bg-slate-100 text-slate-700', received: 'bg-sky-100 text-sky-800', inspected: 'bg-indigo-100 text-indigo-800', outcome_agreed: 'bg-amber-100 text-amber-800', closed: 'bg-emerald-100 text-emerald-800' }
   const pill = (txt, cls) => `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${cls}">${txt}</span>`
   let L = null // labels from the server
   const lbl = (group, v) => (L && L[group] && L[group][v]) || v || '—'
@@ -26,7 +26,7 @@ window.RiqReturns = function (h) {
   }
 
   // ───────── Physical returns list ─────────
-  const VIEWS = [['open', 'Open'], ['expected', 'Expected'], ['received', 'Received'], ['inspected', 'Inspected'], ['outcome_agreed', 'Outcome agreed'], ['overdue', 'Overdue'], ['manager', 'Needs manager'], ['closed', 'Closed'], ['all', 'All'], ['archived', 'Archived']]
+  const VIEWS = [['open', 'Open'], ['label_needed', 'Label needed'], ['expected', 'Awaiting return'], ['received', 'Received'], ['inspected', 'Inspected'], ['outcome_agreed', 'Refund/outcome due'], ['overdue', 'Overdue'], ['manager', 'Needs manager'], ['closed', 'Closed'], ['all', 'All'], ['archived', 'Archived']]
   let view = (() => { try { return localStorage.getItem('riq.returnsView') || 'open' } catch { return 'open' } })()
   let q = ''
 
@@ -39,7 +39,7 @@ window.RiqReturns = function (h) {
     app.innerHTML = `
       <section id="returns-desk">
         <div class="flex flex-wrap items-end justify-between gap-4 mb-2">
-          <div><h1 class="text-2xl font-bold"><i class="fas fa-rotate-left mr-2 text-slate-400"></i>Returns</h1><p class="text-sm text-slate-500">Expected → Received → Inspected → Outcome agreed → Closed. Red = received but no outcome after 2 working days.</p></div>
+          <div><h1 class="text-2xl font-bold"><i class="fas fa-rotate-left mr-2 text-slate-400"></i>Returns</h1><p class="text-sm text-slate-500">Label needed → Awaiting return → Received → Inspected → Refund/outcome due → Closed. Red = received but no outcome after 2 working days.</p></div>
           <div class="flex flex-wrap gap-2">
             <button id="ret-new" class="px-3 py-1.5 rounded-md bg-slate-900 text-white text-sm"><i class="fas fa-plus mr-1"></i>New return</button>
             ${isManager ? `<a href="/returns/import" data-link class="px-3 py-1.5 rounded-md border border-slate-300 text-sm bg-white"><i class="fas fa-file-import mr-1"></i>Import sheet</a><button id="ret-backfill" class="px-3 py-1.5 rounded-md border border-slate-300 text-sm bg-white" title="Create an Expected return for every Amazon return-authorisation notice that has none yet (dry run first)"><i class="fas fa-clock-rotate-left mr-1"></i>Backfill from notices</button>` : ''}
@@ -47,8 +47,8 @@ window.RiqReturns = function (h) {
           </div>
         </div>
         ${tabs('physical', c)}
-        <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4 text-sm">
-          ${[['Open', s.open, ''], ['Expected', s.expected, 'text-slate-600'], ['Received, no outcome', (s.received || 0) + (s.inspected || 0), 'text-sky-700'], ['Overdue', s.overdue, s.overdue ? 'text-red-700' : ''], ['Needs manager', s.manager, s.manager ? 'text-violet-700' : '']].map(([l, v, cls]) => `<div class="kpi bg-white rounded-xl shadow-sm p-3"><div class="text-xs text-slate-500">${l}</div><div class="text-2xl font-bold ${cls}">${v ?? 0}</div></div>`).join('')}
+        <div class="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4 text-sm">
+          ${[['Open', s.open, ''], ['Label needed', s.label_needed, s.label_needed ? 'text-violet-700' : ''], ['Awaiting return', s.expected, 'text-slate-600'], ['Received, no outcome', (s.received || 0) + (s.inspected || 0), 'text-sky-700'], ['Overdue', s.overdue, s.overdue ? 'text-red-700' : ''], ['Needs manager', s.manager, s.manager ? 'text-violet-700' : '']].map(([l, v, cls]) => `<div class="kpi bg-white rounded-xl shadow-sm p-3"><div class="text-xs text-slate-500">${l}</div><div class="text-2xl font-bold ${cls}">${v ?? 0}</div></div>`).join('')}
         </div>
         <div class="flex flex-wrap items-center gap-2 mb-3">
           <div class="flex flex-wrap gap-1 text-sm">${VIEWS.map(([v, l]) => `<button data-view="${v}" class="px-3 py-1.5 rounded-md ${view === v ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 hover:bg-slate-50'}">${l}</button>`).join('')}</div>
@@ -127,7 +127,7 @@ window.RiqReturns = function (h) {
     L = data.labels
     const r = data.return
     const st = r.status
-    const steps = ['expected', 'received', 'inspected', 'outcome_agreed', 'closed']
+    const steps = ['label_needed', 'expected', 'received', 'inspected', 'outcome_agreed', 'closed']
     const stepIdx = steps.indexOf(st)
     const locked = st === 'closed'
     const supplierOpts = (cur) => `<option value="">— choose —</option>` + lk.suppliers.filter((x) => x.active || x.code === cur).map((x) => `<option value="${esc(x.code)}" ${cur === x.code ? 'selected' : ''}>${esc(x.code)}${x.label ? ' · ' + esc(x.label) : ''}</option>`).join('')
@@ -189,7 +189,7 @@ window.RiqReturns = function (h) {
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-sm">
-            ${st === 'expected' ? `<button id="ret-receive" class="px-4 py-2 rounded-md bg-sky-600 text-white font-medium"><i class="fas fa-box-open mr-1"></i>Received</button>` : ''}
+            ${st === 'expected' || st === 'label_needed' ? `<button id="ret-receive" class="px-4 py-2 rounded-md bg-sky-600 text-white font-medium"><i class="fas fa-box-open mr-1"></i>Received</button>` : ''}
             ${['received', 'inspected', 'outcome_agreed'].includes(st) ? `<button id="ret-close" class="px-4 py-2 rounded-md bg-emerald-700 text-white font-medium" ${r.items_without_outcome || r.manager_items ? 'disabled title="Every phone needs an outcome and any manager flags cleared first"' : ''}><i class="fas fa-check mr-1"></i>Close return</button>` : ''}
             ${st === 'closed' ? `<button id="ret-reopen" class="px-3 py-2 rounded-md border border-slate-300">Reopen</button>` : ''}
             ${isManager ? (r.archived_at ? `<button id="ret-archive" data-un="1" class="px-3 py-2 rounded-md border border-slate-300 text-sm" title="Bring this return back into the lists"><i class="fas fa-box-open mr-1"></i>Unarchive</button>` : `<button id="ret-archive" class="px-3 py-2 rounded-md text-slate-600 hover:bg-slate-100" title="Archive (keeps phones, photos and history; hides from lists). Returns are never deleted."><i class="fas fa-box-archive"></i></button>`) : ''}
@@ -464,7 +464,7 @@ window.RiqReturns = function (h) {
           <form id="rep-range" class="flex flex-wrap items-end gap-2 text-sm"><label>From<input type="date" name="from" class="field-input mt-0 py-1" value="${esc(rfrom)}"></label><label>To<input type="date" name="to" class="field-input mt-0 py-1" value="${esc(rto)}"></label><button class="px-3 py-1.5 rounded-md bg-slate-900 text-white">Apply</button><a href="/api/returns/export.csv${qs}" class="px-3 py-1.5 rounded-md border border-slate-300 bg-white"><i class="fas fa-file-csv mr-1"></i>Export CSV</a>${isManager ? `<a href="/api/returns/export.csv${qs}${qs ? '&' : '?'}include_names=1" class="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-600" title="Same export plus the customer-name column from the old sheet (legacy rows only). Managers only."><i class="fas fa-user-lock mr-1"></i>Export with legacy names</a>` : ''}</form>
         </div>
         ${tabs('reports', c)}
-        <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4 text-sm">
+        <div class="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4 text-sm">
           ${[['Returns', t.returns], ['Closed', t.closed], ['Missing cable', cb.missing, cb.missing ? 'text-amber-700' : ''], ['Cable damaged/burnt', cb.damaged, cb.damaged ? 'text-red-700' : ''], ['Repeat returns', data.repeat_returns, data.repeat_returns ? 'text-amber-700' : '']].map(([l, v, cls]) => `<div class="kpi bg-white rounded-xl shadow-sm p-3"><div class="text-xs text-slate-500">${l}</div><div class="text-2xl font-bold ${cls || ''}">${v ?? 0}</div></div>`).join('')}
         </div>
         <div class="grid md:grid-cols-2 gap-4">

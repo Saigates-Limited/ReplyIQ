@@ -1,3 +1,4 @@
+import { inboxScopeSql, parseScope } from '../inbox/scope'
 import { Hono } from 'hono'
 import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
@@ -127,6 +128,8 @@ const EVENT_FLAGS = `
 casesApi.get('/', async (c) => {
   const sql = getDb(c.env)
   const status = c.req.query('status') ?? 'active'
+  // scope=inbox (default): only conversations with a customer message and no open A-to-z/chargeback. scope=everything: all cases (search).
+  const SCOPE = parseScope(c.req.query('scope')) === 'inbox' && status !== 'archived' ? `AND ${inboxScopeSql('cases')}` : ''
   if (status === 'staff_sent' && c.get('user').role !== 'manager') return c.json({ error: 'Managers only' }, 403)
   try {
     // Queue order (agreed with Saigates): overdue first, then Red (angry) / Purple (dispute), then everyone else by deadline.
@@ -152,8 +155,10 @@ casesApi.get('/', async (c) => {
        WHERE CASE WHEN $1 = 'archived' THEN cases.archived_at IS NOT NULL
                   WHEN $1 = 'staff_sent' THEN ${STAFF_AT} IS NOT NULL
                   WHEN $1 = 'all' THEN cases.archived_at IS NULL
-                  WHEN $1 IN ('active','open') THEN cases.status <> 'resolved' AND cases.archived_at IS NULL
+                  WHEN $1 = 'active' THEN cases.status <> 'resolved' AND cases.archived_at IS NULL
+                  WHEN $1 = 'open' THEN cases.status IN ('open','update_customer') AND cases.archived_at IS NULL  -- Needs reply
                   ELSE cases.status = $1 AND cases.archived_at IS NULL END
+         ${SCOPE}
        ORDER BY
          CASE WHEN $1 = 'staff_sent' THEN ${STAFF_AT} END DESC NULLS LAST,  -- review folder: newest staff send first
          CASE WHEN cases.status = 'resolved' THEN 1 ELSE 0 END,  -- in "All", resolved cases sink to the bottom

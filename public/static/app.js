@@ -16,7 +16,8 @@
     resolved: 'bg-slate-200 text-slate-700',
   }
   // Inbox folders (sidebar). "open" = every unresolved case (what used to be Active + Open).
-  const FOLDERS = [['open', 'Open'], ['awaiting_customer', 'Awaiting customer'], ['update_customer', 'Update customer'], ['resolved', 'Resolved'], ['all', 'All']]
+  // Inbox = customer messages only (1 Dec 2026). Return/refund notices live under Returns; open A-to-z claims and chargebacks on their own tabs.
+  const FOLDERS = [['open', 'Needs reply'], ['awaiting_customer', 'Awaiting customer'], ['update_customer', 'Update customer'], ['resolved', 'Resolved'], ['all', 'All messages']]
   const folderList = () => [...FOLDERS, ...(isManager ? [['staff_sent', 'Sent by staff without manager approval'], ['archived', 'Archive']] : [])]
   const FOLDER_ICON = { open: 'fa-envelope-open', awaiting_customer: 'fa-hourglass-half', update_customer: 'fa-bell', resolved: 'fa-circle-check', all: 'fa-layer-group', staff_sent: 'fa-user-clock', archived: 'fa-box-archive' }
 
@@ -1602,10 +1603,14 @@
     if (caseId) renderCase(caseId)
     else document.querySelector('.inbox')?.classList.remove('show-detail')
   }
+  let everywhere = false // search widened to every case (returns-only notices, claims, other folders)
   async function loadInboxList() {
-    page = 1
+    page = 1; everywhere = false
     try { const { data } = await axios.get('/api/cases', { params: { status: listFilter } }); inboxCases = data.cases; inboxNow = dayjs(data.now) } catch (err) { return renderError(err) }
     filterInboxList()
+  }
+  async function searchEverywhere() {
+    try { const { data } = await axios.get('/api/cases', { params: { status: 'all', scope: 'everything' } }); inboxCases = data.cases; inboxNow = dayjs(data.now); everywhere = true; page = 1; filterInboxList() } catch (err) { toast(err.response?.data?.error || err.message, 'err') }
   }
   function filterInboxList() {
     const el = document.getElementById('inbox-list'); if (!el) return
@@ -1635,6 +1640,10 @@
     }).join('') : inboxCases.length
       ? `<div class="p-6 text-sm text-slate-500 text-center"><i class="fas fa-filter mr-1"></i>${inboxCases.length} conversation${inboxCases.length === 1 ? '' : 's'} in this folder, hidden by your ${toneFilter.size && q ? 'tone filter and search' : toneFilter.size ? 'tone filter' : 'search'}.<br><button id="inbox-show-all" class="mt-2 px-3 py-1.5 rounded-md bg-slate-900 text-white text-xs">Show all ${inboxCases.length}</button></div>`
       : '<p class="p-6 text-sm text-slate-400 text-center">Nothing in this folder.</p>'
+    if (q && !everywhere) el.insertAdjacentHTML(rows.length ? 'beforeend' : 'afterbegin', `<div class="p-3 text-xs text-slate-500 text-center border-t border-slate-100">${rows.length ? 'Not what you need?' : 'Not in this folder.'} <button id="search-everywhere" class="underline text-slate-700">Search all cases</button> <span class="text-slate-400">(returns, claims, every folder)</span></div>`)
+    if (everywhere) el.insertAdjacentHTML('afterbegin', `<div class="p-2 text-xs bg-amber-50 text-amber-900 border-b border-amber-200 flex items-center gap-2"><i class="fas fa-magnifying-glass"></i>Searching all cases, not just this folder. <button id="search-back" class="ml-auto underline">Back to folder</button></div>`)
+    document.getElementById('search-everywhere')?.addEventListener('click', searchEverywhere)
+    document.getElementById('search-back')?.addEventListener('click', () => loadInboxList())
     document.getElementById('inbox-show-all')?.addEventListener('click', () => {
       toneFilter.clear(); localStorage.setItem('riq.tones', '[]'); searchTerm = ''
       const si = document.getElementById('global-search'); if (si) si.value = ''

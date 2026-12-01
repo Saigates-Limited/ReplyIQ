@@ -2,7 +2,7 @@
 // Nothing here is ever passed to OpenAI (see ai.ts: the payload builder never reads returns / return_items).
 import type { getDb } from '../db'
 import { checkImei } from './imei'
-import { evaluateItem, isOverdue, daysSince, canMove, FRP_UNLOCK_DAYS, type ReturnStatus, RETURN_STATUSES, REASONS, CABLES, OUTCOMES, DISPOSITIONS } from './rules'
+import { evaluateItem, isOverdue, daysSince, canMove, FRP_UNLOCK_DAYS, type ReturnStatus, RETURN_STATUSES, REASONS, CABLES, OUTCOMES, DISPOSITIONS, BEFORE_RECEIPT } from './rules'
 
 export type Sql = ReturnType<typeof getDb>
 
@@ -84,13 +84,14 @@ export async function createReturn(sql: Sql, input: CreateInput, userId: number 
                             : await sql`SELECT id, delivery_date, device_model, tracking_number FROM cases WHERE order_id = ${orderId} ORDER BY id LIMIT 1`
   const [prev] = await sql`SELECT id FROM returns WHERE order_id = ${orderId} ORDER BY created_at DESC LIMIT 1`
   const qty = Math.max(1, Math.min(10, Number(input.quantity ?? 1) || 1))
-  const status = input.status ?? 'expected'
+  // From an Amazon return notice with no label yet → Label needed (phones are Hazmat: Amazon waits for our label).
+  const status = input.status ?? (input.event_id && !input.return_tracking ? 'label_needed' : 'expected')
   const [r] = await sql`
     INSERT INTO returns (case_id, event_id, order_id, order_date, delivery_date, marketplace, sku, asin, quantity, amazon_reason, customer_comment, return_tracking, notes, status,
                          received_at, received_by, repeat_of, repeat_reason, legacy_customer_name, import_batch_id, import_row, review_flags, created_by)
     VALUES (${k?.id ?? null}, ${input.event_id ?? null}, ${orderId}, ${input.order_date ?? null}, ${input.delivery_date ?? (k?.delivery_date ? String(k.delivery_date).slice(0, 10) : null)},
             ${input.marketplace ?? 'Amazon.co.uk'}, ${input.sku ? String(input.sku).toUpperCase() : null}, ${input.asin ?? null}, ${qty}, ${input.amazon_reason ?? null}, ${input.customer_comment ?? null},
-            ${input.return_tracking ?? null}, ${input.notes ?? null}, ${status}, ${input.received_at ?? (status !== 'expected' ? new Date() : null)}, ${input.received_by ?? (status !== 'expected' ? userId : null)},
+            ${input.return_tracking ?? null}, ${input.notes ?? null}, ${status}, ${input.received_at ?? (!BEFORE_RECEIPT.includes(status) ? new Date() : null)}, ${input.received_by ?? (!BEFORE_RECEIPT.includes(status) ? userId : null)},
             ${prev?.id ?? null}, ${prev ? 'order' : null}, ${k ? null : (input.legacy_customer_name ?? null)}, ${input.import_batch_id ?? null}, ${input.import_row ?? null}, ${sql.json(input.review_flags ?? [])}, ${userId})
     RETURNING id`
   for (let n = 1; n <= qty; n++) await sql`INSERT INTO return_items (return_id, item_no) VALUES (${r.id}, ${n})`
@@ -109,7 +110,7 @@ export async function expectedFromNotice(sql: Sql, ev: { id: number; case_id: nu
 export async function receive(sql: Sql, id: number, userId: number, b: { return_tracking?: string | null; imeis?: (string | null)[]; imei_matches?: string[] }) {
   const [r] = await sql`SELECT id, status, order_id FROM returns WHERE id = ${id}`
   if (!r) return { error: 'Return not found', status: 404 as const }
-  if (r.status !== 'expected') return { error: `Already ${r.status}`, status: 409 as const }
+  if (!BEFORE_RECEIPT.includes(r.status)) return { error: `Already ${r.status}`, status: 409 as const }
   const items = await sql`SELECT id, item_no FROM return_items WHERE return_id = ${id} ORDER BY item_no`
   const flags: string[] = []
   for (let i = 0; i < items.length; i++) {

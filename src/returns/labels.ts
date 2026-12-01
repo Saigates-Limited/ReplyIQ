@@ -165,7 +165,10 @@ export async function matchLabel(sql: Sql, labelId: number, orderId: string, png
   const [req] = await sql`DELETE FROM return_labels WHERE order_id = ${orderId} AND status = 'requested' AND id <> ${labelId}
                           RETURNING requested_at, requested_by`
   if (req) await sql`UPDATE return_labels SET requested_at = ${req.requested_at}, requested_by = ${req.requested_by} WHERE id = ${labelId}`
-  if (status === 'ready' && ret) await sql`UPDATE returns SET return_tracking = ${lab.tracking_number}, updated_at = now() WHERE id = ${ret.id} AND (return_tracking IS NULL OR return_tracking = '')`
+  if (status === 'ready' && ret) {
+    await sql`UPDATE returns SET return_tracking = ${lab.tracking_number}, updated_at = now() WHERE id = ${ret.id} AND (return_tracking IS NULL OR return_tracking = '')`
+    await sql`UPDATE returns SET status = 'expected' WHERE id = ${ret.id} AND status = 'label_needed'`.catch(() => {}) // label made → Awaiting return
+  }
   let attach_error: string | null = null
   if (caseId) {
     const a = await attachLabelToCase(sql, labelId, caseId, want?.requested_by ?? null)

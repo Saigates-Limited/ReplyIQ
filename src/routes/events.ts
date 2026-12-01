@@ -1,3 +1,4 @@
+import { inboxScopeSql } from '../inbox/scope'
 // Amazon events: A-to-Z claims, return requests, chargebacks.
 // Each row is parsed from an Amazon notice email during sync and linked to the order's case.
 import { Hono } from 'hono'
@@ -81,10 +82,10 @@ eventsApi.get('/counts', async (c) => {
         (SELECT COUNT(*) FROM amazon_events e JOIN cases c ON c.id = e.case_id WHERE ${af} AND e.kind LIKE 'atoz%' AND e.status NOT IN ('won','lost','closed'))::int AS atoz,
         (SELECT COUNT(*) FROM amazon_events e JOIN cases c ON c.id = e.case_id WHERE ${af} AND e.kind = 'return_request' AND e.status NOT IN ('refunded','closed'))::int AS returns,
         (SELECT COUNT(*) FROM amazon_events e JOIN cases c ON c.id = e.case_id WHERE ${af} AND e.kind = 'chargeback' AND e.status NOT IN ('won','lost','closed'))::int AS chargebacks,
-        (SELECT COUNT(*) FROM cases c WHERE c.status <> 'resolved' AND ${af})::int AS messages,
-        (SELECT COUNT(*) FROM cases c WHERE c.status = 'awaiting_customer' AND ${af})::int AS awaiting_customer,
-        (SELECT COUNT(*) FROM cases c WHERE c.status = 'update_customer' AND ${af})::int AS update_customer,
-        (SELECT COUNT(*) FROM cases c WHERE c.status = 'resolved' AND ${af})::int AS resolved,
+        (SELECT COUNT(*) FROM cases c WHERE c.status IN ('open','update_customer') AND ${af} AND ${inboxScopeSql('c')})::int AS messages,
+        (SELECT COUNT(*) FROM cases c WHERE c.status = 'awaiting_customer' AND ${af} AND ${inboxScopeSql('c')})::int AS awaiting_customer,
+        (SELECT COUNT(*) FROM cases c WHERE c.status = 'update_customer' AND ${af} AND ${inboxScopeSql('c')})::int AS update_customer,
+        (SELECT COUNT(*) FROM cases c WHERE c.status = 'resolved' AND ${af} AND ${inboxScopeSql('c')})::int AS resolved,
         ${af === 'TRUE' ? '0' : '(SELECT COUNT(*) FROM cases c WHERE c.archived_at IS NOT NULL)'}::int AS archived`)
     // Knowledge-base rules awaiting a manager's decision (table arrives with migration 0011)
     const [kb] = await sql`SELECT COUNT(*)::int AS n FROM kb_rules WHERE status = 'draft'`.catch(() => [{ n: 0 }])

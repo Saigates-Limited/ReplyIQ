@@ -41,7 +41,7 @@ returnsApi.get('/summary', async (c) => {
     const rows = (await sql.unsafe(`SELECT r.id, r.status, r.received_at, (SELECT COUNT(*)::int FROM return_items i WHERE i.return_id = r.id AND i.needs_manager AND i.manager_cleared_at IS NULL) AS manager_items FROM returns r WHERE r.status <> 'closed'${(await hasReturnArchive(sql)) ? ' AND r.archived_at IS NULL' : ''}`)).map((r: any) => decorate(r))
     const [refunds] = await sql`SELECT COUNT(*) FILTER (WHERE status IN ('alert','chasing','claim_filed'))::int AS alerts, COUNT(*) FILTER (WHERE status = 'open')::int AS unreconciled FROM amazon_events WHERE kind = 'refund_initiated'`.catch(() => [{ alerts: 0, unreconciled: 0 }])
     return c.json({
-      open: rows.length, expected: rows.filter((r: any) => r.status === 'expected').length, received: rows.filter((r: any) => r.status === 'received').length,
+      open: rows.length, label_needed: rows.filter((r: any) => r.status === 'label_needed').length, expected: rows.filter((r: any) => r.status === 'expected').length, received: rows.filter((r: any) => r.status === 'received').length,
       inspected: rows.filter((r: any) => r.status === 'inspected').length, outcome_agreed: rows.filter((r: any) => r.status === 'outcome_agreed').length,
       overdue: rows.filter((r: any) => r.overdue).length, manager: rows.filter((r: any) => r.manager_items > 0).length,
       refund_alerts: refunds.alerts, refund_unreconciled: refunds.unreconciled,
@@ -142,6 +142,8 @@ returnsApi.patch('/:id{[0-9]+}', async (c) => {
     if ('sku' in b) { up.sku = b.sku ? String(b.sku).toUpperCase() : null; if (up.sku) await ensureSku(sql, up.sku, null, user.id) }
     for (const k of ['delivery_date', 'order_date']) if (k in b) up[k] = b[k] ? String(b[k]).slice(0, 10) : null
     if (Object.keys(up).length) await sql`UPDATE returns SET ${sql(up)} WHERE id = ${id}`
+    // A return tracking number means the label exists: Label needed → Awaiting return.
+    if (up.return_tracking) await sql`UPDATE returns SET status = 'expected' WHERE id = ${id} AND status = 'label_needed'`
     return c.json({ return: await loadReturn(sql, id) })
   } finally { await sql.end() }
 })

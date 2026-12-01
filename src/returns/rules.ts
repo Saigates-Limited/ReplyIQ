@@ -1,9 +1,12 @@
 // Business rules for physical returns. Pure functions so they can be unit-tested; the API applies their results.
 import { workingDaysBetween } from '../carrier/workdays'
 
-export const RETURN_STATUSES = ['expected', 'received', 'inspected', 'outcome_agreed', 'closed'] as const
+// Amazon RMA order (1 Dec 2026): Label needed → Awaiting return ('expected') → Received → Inspected → Refund/outcome due → Closed.
+export const RETURN_STATUSES = ['label_needed', 'expected', 'received', 'inspected', 'outcome_agreed', 'closed'] as const
 export type ReturnStatus = (typeof RETURN_STATUSES)[number]
-export const STATUS_LABEL: Record<ReturnStatus, string> = { expected: 'Expected', received: 'Received', inspected: 'Inspected', outcome_agreed: 'Outcome agreed', closed: 'Closed' }
+export const STATUS_LABEL: Record<ReturnStatus, string> = { label_needed: 'Label needed', expected: 'Awaiting return', received: 'Received', inspected: 'Inspected', outcome_agreed: 'Refund/outcome due', closed: 'Closed' }
+/** Statuses before the phone is back with us. */
+export const BEFORE_RECEIPT: ReturnStatus[] = ['label_needed', 'expected']
 
 export const REASONS = ['faulty', 'cosmetic', 'change_of_mind', 'returned_to_sender', 'wrong_item'] as const
 export type Reason = (typeof REASONS)[number]
@@ -82,5 +85,6 @@ export function daysSince(ret: { order_date: string | Date | null; delivery_date
 /** Status transitions a user may make. Closing needs an outcome on every item. */
 export function canMove(from: ReturnStatus, to: ReturnStatus): boolean {
   const order = RETURN_STATUSES.indexOf(from), next = RETURN_STATUSES.indexOf(to)
-  return next === order + 1 || (next < order && next >= 1) // forward one step, or back (not to "expected") to correct a mistake
+  const received = RETURN_STATUSES.indexOf('received')
+  return next === order + 1 || (next < order && next >= received) // forward one step, or back (not before Received) to correct a mistake
 }
