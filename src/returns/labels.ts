@@ -187,3 +187,53 @@ export async function markUploaded(sql: Sql, labelId: number, userId: number, vi
                         WHERE id = ${labelId} AND status IN ('ready','uploaded') RETURNING id`
   return !!r
 }
+
+/**
+ * 14-day rule (Sagar, 1 Dec 2026): the countdown starts when the label is saved on Amazon (that day is day 1).
+ * From day 15, a label whose Royal Mail tracking shows no update is closed on Amazon.
+ */
+export const COUNTDOWN_DAYS = 14
+const londonDay = (d: Date) => {
+  const [y, m, dd] = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d).split('-').map(Number)
+  return Date.UTC(y, m - 1, dd) / 86_400_000
+}
+export function countdown(uploadedAt: Date, now = new Date()) {
+  const day = londonDay(now) - londonDay(uploadedAt) + 1
+  const closeOn = new Date((londonDay(uploadedAt) + COUNTDOWN_DAYS) * 86_400_000).toISOString().slice(0, 10)
+  return { day, closeOn, due: day > COUNTDOWN_DAYS }
+}
+
+/** SQL for the countdown list: saved on Amazon, no scan seen, not closed, phone not received. */
+export const COUNTDOWN_WHERE = `l.status = 'uploaded' AND l.first_scan_at IS NULL AND l.amazon_closed_at IS NULL
+  AND (r.id IS NULL OR r.status = 'expected')`
+
+export async function recordTrackingCheck(sql: Sql, labelId: number, userId: number, result: 'moving' | 'no_update', note: string | null) {
+  const [r] = await sql`UPDATE return_labels SET tracking_checked_at = now(), tracking_checked_by = ${userId}, tracking_note = ${note},
+                          first_scan_at = CASE WHEN ${result} = 'moving' THEN COALESCE(first_scan_at, now()) ELSE first_scan_at END
+                        WHERE id = ${labelId} AND status = 'uploaded' AND amazon_closed_at IS NULL RETURNING id`
+  return !!r
+}
+
+/** Record that the return request was closed on Amazon. Only from day 15 and only with no scan seen. */
+export async function markClosedOnAmazon(sql: Sql, labelId: number, userId: number, via: 'staff' | 'claude_browser', now = new Date()) {
+  const [l] = await sql`SELECT uploaded_at, first_scan_at, amazon_closed_at, status FROM return_labels WHERE id = ${labelId}`
+  if (!l || l.status !== 'uploaded') return { ok: false, error: 'Only a label saved on Amazon can be closed' }
+  if (l.amazon_closed_at) return { ok: true }
+  if (l.first_scan_at) return { ok: false, error: 'The tracking showed the parcel moving: do not close this return' }
+  const c = countdown(new Date(l.uploaded_at), now)
+  if (!c.due) return { ok: false, error: `Day ${c.day} of ${COUNTDOWN_DAYS}: close only from ${c.closeOn}` }
+  await sql`UPDATE return_labels SET amazon_closed_at = now(), amazon_closed_by = ${userId}, amazon_closed_via = ${via} WHERE id = ${labelId}`
+  return { ok: true }
+}
+
+/** Labels saved on Amazon before ReplyIQ kept them (manager): records the upload date so the 14-day rule applies. */
+export async function backfillUploaded(sql: Sql, orderId: string, tracking: string, uploadedOn: string, userId: number) {
+  const [dup] = await sql`SELECT id FROM return_labels WHERE tracking_number = ${tracking} AND status <> 'void'`
+  if (dup) return { id: dup.id, existing: true }
+  const [ret] = await sql`SELECT id, return_tracking FROM returns WHERE order_id = ${orderId} AND archived_at IS NULL ORDER BY created_at DESC LIMIT 1`
+  const at = `${uploadedOn}T12:00:00Z`
+  const [row] = await sql`INSERT INTO return_labels (order_id, return_id, tracking_number, source, status, created_by, created_at, matched_at, uploaded_at, uploaded_by, uploaded_via)
+                          VALUES (${orderId}, ${ret?.id ?? null}, ${tracking}, 'upload', 'uploaded', ${userId}, ${at}, ${at}, ${at}, ${userId}, 'staff') RETURNING id`
+  if (ret && !ret.return_tracking) await sql`UPDATE returns SET return_tracking = ${tracking}, updated_at = now() WHERE id = ${ret.id}`
+  return { id: row.id, existing: false }
+}

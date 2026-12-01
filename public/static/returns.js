@@ -21,7 +21,7 @@ window.RiqReturns = function (h) {
   async function counts() {
     try {
       const [{ data }, lb] = await Promise.all([axios.get('/api/returns/summary'), axios.get('/api/return-labels/summary').catch(() => ({ data: {} }))])
-      return { physical: data.open, refunds: data.refund_alerts, labels: (lb.data.requested || 0) + (lb.data.new || 0) + (lb.data.ready || 0) + (lb.data.unmatched || 0), _summary: data }
+      return { physical: data.open, refunds: data.refund_alerts, labels: (lb.data.close_due || 0) + (lb.data.requested || 0) + (lb.data.new || 0) + (lb.data.ready || 0) + (lb.data.unmatched || 0), _labels: lb.data, _summary: data }
     } catch { return {} }
   }
 
@@ -554,8 +554,17 @@ window.RiqReturns = function (h) {
   }
 
   const LSTATUS = { requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'], attached: ['Sent with the reply (no Amazon return)', 'bg-emerald-100 text-emerald-800'] }
-  const LVIEWS = [['todo', 'To do'], ['uploaded', 'Saved on Amazon (30 days)'], ['all', 'All']]
+  const LVIEWS = [['todo', 'To do'], ['countdown', '14-day tracking'], ['uploaded', 'Saved on Amazon (30 days)'], ['all', 'All']]
   let lview = 'todo'
+  const fmtDay = (ymd) => new Date(ymd + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+  function countdownLine(r) {
+    if (r.amazon_closed_at) return `<div class="text-[11px] text-slate-600 mt-1">Closed on Amazon ${fmtDateTime(r.amazon_closed_at)}${r.amazon_closed_via === 'claude_browser' ? ' (Claude)' : ''}</div>`
+    if (r.first_scan_at) return `<div class="text-[11px] text-emerald-700 mt-1">Parcel moving${r.tracking_note ? ': ' + esc(r.tracking_note) : ''}</div>`
+    if (!r.countdown || r.status !== 'uploaded' || (r.return_status && r.return_status !== 'expected')) return ''
+    const c = r.countdown, checked = r.tracking_checked_at ? ` · tracking checked ${fmtDateTime(r.tracking_checked_at)}` : ''
+    return c.due ? `<div class="text-[11px] text-red-700 font-semibold mt-1">Day ${c.day} — no scan: close the return on Amazon${checked}</div>`
+      : `<div class="text-[11px] text-slate-500 mt-1">Day ${c.day} of 14 · close on ${fmtDay(c.closeOn)} if no tracking update${checked}</div>`
+  }
   async function renderLabels() {
     app.innerHTML = `<p class="text-slate-500"><i class="fas fa-spinner fa-spin mr-2"></i>Loading return labels…</p>`
     let data, c
@@ -574,6 +583,7 @@ window.RiqReturns = function (h) {
           </div>
         </div>
         ${tabs('labels', c)}
+        ${c._labels?.close_due && lview !== 'countdown' ? `<button data-lview="countdown" class="w-full text-left mb-3 px-4 py-2 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"><i class="fas fa-clock mr-1"></i>${c._labels.close_due} label${c._labels.close_due === 1 ? '' : 's'} on day 15 or later: check the Royal Mail tracking and close the return on Amazon if there is no update →</button>` : ''}
         <div class="flex flex-wrap gap-1 mb-3">${LVIEWS.map(([k, l]) => `<button data-lview="${k}" class="px-3 py-1 rounded-full text-xs ${lview === k ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-600'}">${l}</button>`).join('')}</div>
         <div class="bg-white rounded-xl shadow-sm overflow-hidden">
           <table class="riq"><thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500"><tr>
@@ -583,18 +593,19 @@ window.RiqReturns = function (h) {
               <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : 'uploaded'}</div></td>
               <td class="px-4 py-3">${r.order_id ? (r.return_id ? `<a href="/returns/${r.return_id}" data-link class="font-mono text-xs text-sky-700">${esc(r.order_id)}</a>` : `<span class="font-mono text-xs">${esc(r.order_id)}</span>`) : '<span class="text-slate-400 text-xs">—</span>'}<div class="text-xs text-slate-500">${esc(r.case_ref || '')} ${esc(r.sku || '')}</div></td>
               <td class="px-4 py-3 font-mono text-xs">${r.tracking_number ? `${esc(r.tracking_number)} <button class="text-slate-400 hover:text-slate-700" data-copy="${esc(r.tracking_number)}" title="Copy"><i class="far fa-copy"></i></button>` : '<span class="text-slate-400">—</span>'}</td>
-              <td class="px-4 py-3">${pill(st, cls)}${r.overdue ? `<div class="text-[11px] text-red-700 font-semibold mt-1">No Royal Mail email after 15 min — check the label was created with saigateslimited@gmail.com, then Check mail now (or upload the PDF)</div>` : ''}${r.problem ? `<div class="text-[11px] text-amber-800 mt-1">${esc(r.problem)}</div>` : ''}${r.uploaded_at ? `<div class="text-[11px] text-emerald-700 mt-1">${fmtDateTime(r.uploaded_at)} · ${esc(r.uploaded_by_name || '')}${r.uploaded_via === 'claude_browser' ? ' (Claude)' : ''}</div>` : ''}</td>
+              <td class="px-4 py-3">${pill(st, cls)}${r.overdue ? `<div class="text-[11px] text-red-700 font-semibold mt-1">No Royal Mail email after 15 min — check the label was created with saigateslimited@gmail.com, then Check mail now (or upload the PDF)</div>` : ''}${r.problem ? `<div class="text-[11px] text-amber-800 mt-1">${esc(r.problem)}</div>` : ''}${countdownLine(r)}${r.uploaded_at ? `<div class="text-[11px] text-emerald-700 mt-1">${fmtDateTime(r.uploaded_at)} · ${esc(r.uploaded_by_name || '')}${r.uploaded_via === 'claude_browser' ? ' (Claude)' : ''}</div>` : ''}</td>
               <td class="px-4 py-3 text-right whitespace-nowrap text-xs">
                 ${r.has_png ? `<a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/png" download="${esc((r.order_id || 'label') + '_' + r.tracking_number)}.png"><i class="fas fa-image mr-1"></i>PNG</a>` : ''}
                 ${r.has_pdf ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/pdf" target="_blank" rel="noopener"><i class="fas fa-file-pdf mr-1"></i>PDF</a>` : ''}
                 ${['new', 'unmatched'].includes(r.status) ? ` <button class="px-2 py-1 rounded border border-amber-400 text-amber-800" data-match="${r.id}" data-trk="${esc(r.tracking_number)}">Match</button>` : ''}
                 ${r.status === 'ready' ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" target="_blank" rel="noopener" href="https://sellercentral.amazon.co.uk/manage/returns/mfn?~return_status=PendingLabel"><i class="fas fa-up-right-from-square mr-1"></i>Amazon</a> <button class="px-2 py-1 rounded bg-emerald-700 text-white" data-up="${r.id}">Saved on Amazon</button>` : ''}
+                ${r.countdown && r.status === 'uploaded' && !r.first_scan_at && !r.amazon_closed_at ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" target="_blank" rel="noopener" href="https://www.royalmail.com/track-your-item#/tracking-results/${encodeURIComponent(r.tracking_number)}"><i class="fas fa-truck mr-1"></i>Tracking</a> <button class="px-2 py-1 rounded border border-emerald-400 text-emerald-800" data-trk-res="moving" data-id="${r.id}" title="The tracking page shows the parcel scanned or moving">Moving</button> <button class="px-2 py-1 rounded border border-slate-300" data-trk-res="no_update" data-id="${r.id}">No update</button>${r.countdown.due ? ` <button class="px-2 py-1 rounded bg-red-700 text-white" data-closed="${r.id}">Closed on Amazon</button>` : ''}` : ''}
                 ${r.status === 'requested' ? ` <button class="px-2 py-1 rounded border border-slate-300" data-cancel="${r.id}" title="The label was not made after all">Cancel request</button>` : ''}
                 ${isManager && !['uploaded', 'requested'].includes(r.status) ? ` <button class="px-2 py-1 rounded border border-red-300 text-red-700" data-void="${r.id}" title="Wrong or duplicate label. Nothing is cancelled at Royal Mail.">Void</button>` : ''}
               </td>
-            </tr>` }).join('') : `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500">${lview === 'todo' ? 'Nothing waiting. Start with Request label for each Amazon return showing “Pending label”.' : 'No labels.'}</td></tr>`}</tbody></table>
+            </tr>` }).join('') : `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500">${lview === 'todo' ? 'Nothing waiting. Start with Request label for each Amazon return showing “Pending label”.' : lview === 'countdown' ? 'No labels waiting for a first scan.' : 'No labels.'}</td></tr>`}</tbody></table>
         </div>
-        <p class="text-xs text-slate-400 mt-2">One return at a time, one live label per order (a replacement voids the old one here). Amazon form: "I will provide a prepaid postage label" → Upload label (the PNG) → Carrier <b>Royal Mail</b> → Tracking ID → Return label cost <b>4.00</b> → Save. Then press <b>Saved on Amazon</b> here.</p>
+        <p class="text-xs text-slate-400 mt-2">One return at a time, one live label per order (a replacement voids the old one here). <b>14-day rule:</b> the countdown starts the day the label is saved on Amazon (day 1); from day 15, if the Royal Mail tracking page shows no update, close the return request on Amazon and press <b>Closed on Amazon</b>. Amazon form: "I will provide a prepaid postage label" → Upload label (the PNG) → Carrier <b>Royal Mail</b> → Tracking ID → Return label cost <b>4.00</b> → Save. Then press <b>Saved on Amazon</b> here.</p>
       </section>`
     const reload = () => renderLabels()
     app.querySelectorAll('[data-lview]').forEach((b) => (b.onclick = () => { lview = b.dataset.lview; reload() }))
@@ -611,6 +622,14 @@ window.RiqReturns = function (h) {
         const { data: m } = await axios.post(`/api/return-labels/${b.dataset.match}/match`, { order_id: order, png })
         toast(m.status === 'ready' ? 'Matched — Return tracking filled' : m.problem, m.status === 'ready' ? 'ok' : 'err'); reload()
       } catch (e) { err(e) }
+    }))
+    app.querySelectorAll('[data-trk-res]').forEach((b) => (b.onclick = async () => {
+      const note = b.dataset.trkRes === 'moving' ? (prompt('What does the tracking page say? (e.g. "Item received at Wolverhampton DO, 3 Dec")') || '') : ''
+      try { await axios.post(`/api/return-labels/${b.dataset.id}/tracking`, { result: b.dataset.trkRes, note }); toast(b.dataset.trkRes === 'moving' ? 'Parcel moving — off the 14-day list' : 'Check recorded'); reload() } catch (e) { err(e) }
+    }))
+    app.querySelectorAll('[data-closed]').forEach((b) => (b.onclick = async () => {
+      if (!confirm('Have you closed this return request on Amazon? (Only on day 15 or later, with no update on the Royal Mail tracking page.)')) return
+      try { await axios.post(`/api/return-labels/${b.dataset.closed}/closed-on-amazon`, { via: 'staff' }); toast('Recorded as closed on Amazon'); reload() } catch (e) { err(e) }
     }))
     app.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => { if (!confirm('Cancel this label request? Only do this if no label was made on the Royal Mail portal.')) return; try { await axios.post(`/api/return-labels/${b.dataset.cancel}/cancel`); reload() } catch (e) { err(e) } }))
     document.getElementById('rl-req').onclick = async () => {

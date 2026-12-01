@@ -37,3 +37,13 @@ test('Gmail query finds forwarded copies too (no sender filter)', () => {
   assert.equal(LABEL_QUERY('newer_than:3d'), 'subject:"Tracked Returns label" has:attachment newer_than:3d')
 })
 
+
+test('14-day rule: upload day is day 1, close from day 15 (London dates)', async () => {
+  const { countdown } = await import('../src/returns/labels')
+  const up = new Date('2026-12-01T10:30:00Z')
+  assert.deepEqual(countdown(up, new Date('2026-12-01T23:00:00Z')), { day: 1, closeOn: '2026-12-15', due: false })
+  assert.deepEqual(countdown(up, new Date('2026-12-14T23:59:00Z')), { day: 14, closeOn: '2026-12-15', due: false })
+  assert.deepEqual(countdown(up, new Date('2026-12-15T00:01:00Z')), { day: 15, closeOn: '2026-12-15', due: true })
+  // late-evening UK upload in summer time counts as that UK day
+  assert.equal(countdown(new Date('2026-07-01T23:30:00Z'), new Date('2026-07-02T12:00:00Z')).day, 1)
+})
