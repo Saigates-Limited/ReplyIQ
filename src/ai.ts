@@ -412,7 +412,11 @@ export function serverChecks(draft: string, kase: CaseRow, mode: DraftMode = 'cu
   // customer not to use or charge the phone. Ordinary battery-drain complaints and "battery health" enquiries are not safety cases.
   const batterySafetyWords = /\b(swollen|swelling|bulging|lifting screen|screen (?:is )?lifting|overheat(?:ing|s)?|excessively hot|very hot|too hot|burning smell|smoke|smoking)\b/.test(d)
   if (kase.battery_flag === true || batterySafetyWords) {
-    if (!/\b(?:stop|avoid|not|don't|do not|refrain from) (?:to )?(?:using|use|charging|charge)\b|\bstopped? (?:using|charging)\b/.test(d))
+    // Accepts the usual ways of saying it: "stop using and charging", "please do not try to use or charge it",
+    // "do not charge it", "keep the phone switched off", "avoid using it".
+    const toldToStop = /\b(?:stop|stopped|avoid|don't|do not|not to|never|refrain from)\b[^.!?\n]{0,25}\b(?:using|use|charging|charge|switch(?:ing)? it on|turn(?:ing)? it on)\b|\bnot (?:using|use|charging|charge)\b/.test(d)
+      || /\b(?:keep|leave)\b[^.!?\n]{0,20}\b(?:switched|turned|powered) off\b/.test(d)
+    if (!toldToStop)
       add('safety_stop_using', toAmazon ? 'warn' : 'fail', 'Safety case (swelling / lifting screen / excessive heat) does not tell the customer to avoid using and charging the phone')
   }
   if (/\b(charge (?:it )?overnight|leave (?:it )?charging overnight|keep (?:it )?charging|continue (?:to )?charg)/.test(d)) add('unsafe_advice', 'fail', 'Suggests continuing to charge the device')
