@@ -79,3 +79,13 @@ test('safety warning: cleared when the phone is already back with us, kept other
   stub(new Error('down'))
   assert.ok(openFindings(await reviewInContext(env, k2, thread, [], d3, serverChecks(d3, k2))).some((f) => f.rule === 'safety_stop_using'))
 })
+
+test('safety warning: common wordings count as telling the customer to stop', () => {
+  const k2: any = { ...kase, battery_flag: true }
+  const has = (t: string) => serverChecks(`Dear Emily,\n\n${t}\n\nKind regards,\nCustomer Support Team`, k2).some((f) => f.rule === 'safety_stop_using')
+  assert.equal(has('Please do not try to use or charge it again while it is showing an overheating warning.'), false)
+  assert.equal(has('Please keep the phone switched off and do not charge it.'), false)
+  assert.equal(has('Please stop using and charging the phone.'), false)
+  assert.equal(has('Please keep it powered off until it reaches us.'), false)
+  assert.equal(has('Please post the phone back to us.'), true)
+})
