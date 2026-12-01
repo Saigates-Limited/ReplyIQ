@@ -36,14 +36,13 @@ test('a clean routine reply is eligible', () => {
   assert.deepEqual(e.reasons, [])
 })
 
-test('each of the three case blockers stops it on its own: open A-to-Z, open chargeback, battery_flag', () => {
+test('each case blocker stops it on its own: open A-to-Z, open chargeback', () => {
   assert.match(why({ kase: { a_to_z_open: true } }), /A-to-Z claim open on this case/)
   assert.match(why({ kase: { chargeback_open: true } }), /Chargeback open on this case/)
-  assert.match(why({ kase: { battery_flag: true } }), /Battery \/ heat flag/)
   // open Amazon notices count even when the case flag was never ticked
   assert.match(why({ openAtozEvents: true }), /A-to-Z claim from Amazon is still open/)
   assert.match(why({ openChargebackEvents: true }), /chargeback from Amazon is still open/)
-  for (const o of [{ kase: { a_to_z_open: true } }, { kase: { chargeback_open: true } }, { kase: { battery_flag: true } }, { openAtozEvents: true }, { openChargebackEvents: true }])
+  for (const o of [{ kase: { a_to_z_open: true } }, { kase: { chargeback_open: true } }, { openAtozEvents: true }, { openChargebackEvents: true }])
     assert.equal(evaluateRoutine(base(o)).eligible, false)
 })
 
@@ -65,8 +64,8 @@ test('needs_manager: the stored flag blocks, and so does a fresh recompute from 
   // stored flag is stale-false, but the customer has since threatened a chargeback / A-to-Z / trading standards
   assert.match(why({ inbound: inbound('I will go to Trading Standards if this is not fixed') }), /Needs a manager: customer mentions legal/)
   assert.match(why({ inbound: inbound('I have raised an A-to-Z claim') }), /Needs a manager/)
-  // battery safety wording in the thread
-  assert.match(why({ inbound: inbound('The battery is swollen and the phone is very hot') }), /Needs a manager: swollen\/hot\/burning battery/)
+  // battery/heat is no longer a manager reason (1 Dec 2026)
+  assert.doesNotMatch(why({ inbound: inbound('The battery is swollen and the phone is very hot') }), /Needs a manager/)
   // refund already issued
   assert.match(why({ kase: { refund_issued: true } }), /Needs a manager: refund already issued/)
   // offering more than £15
@@ -98,4 +97,14 @@ test('setting: defaults to ON, honours a saved value, and FAILS CLOSED if the se
   const err = await getApprovalSettings(stub(new Error('connection lost')))
   assert.equal(err.staff_can_send_routine, false)
   assert.equal(err.read_error, true)
+})
+
+test('battery/heat case: no manager needed, but the reply must tell the customer to stop using and charging it (1 Dec 2026)', () => {
+  const safe = CLEAN.replace('will keep you updated', 'will keep you updated. Please keep the phone switched off and do not charge it')
+  const ok = evaluateRoutine(base({ kase: { battery_flag: true }, draft: { draft_text: safe } }))
+  assert.equal(ok.eligible, true, ok.reasons.join('|'))
+  const missing = evaluateRoutine(base({ kase: { battery_flag: true } }))
+  assert.equal(missing.eligible, false)
+  assert.match(missing.reasons.join('|'), /avoid using and charging/)
+  assert.doesNotMatch(missing.reasons.join('|'), /manager/i)
 })
