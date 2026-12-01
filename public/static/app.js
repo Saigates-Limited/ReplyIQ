@@ -463,7 +463,7 @@
             <div class="chat p-3 sm:p-4 flex flex-col gap-2 max-h-[60vh] overflow-auto" id="chat-scroll">
               ${chatItems(data.messages, data.events, data.attachments || [])}
             </div>
-            ${k.battery_flag ? '<div class="px-5 py-2 text-xs bg-red-600 text-white rounded-b-xl"><i class="fas fa-fire mr-1"></i><strong>Safety flag:</strong> tell the customer to avoid using and charging the phone, return for inspection, manager approval, high urgency.</div>' : ''}
+            ${k.battery_flag ? '<div class="px-5 py-2 text-xs bg-red-600 text-white rounded-b-xl"><i class="fas fa-fire mr-1"></i><strong>Safety flag:</strong> tell the customer to avoid using and charging the phone, return for inspection, high urgency.</div>' : ''}
           </article>
           <section id="draft-workspace"></section>
           </div>
@@ -778,8 +778,10 @@
   function renderDraftWorkspace(caseId, kase, drafts, events) {
     const ws = document.getElementById('draft-workspace')
     const active = drafts.filter((d) => d.status !== 'discarded')
-    const current = active[0] || null
-    const history = active.slice(1)
+    // A sent reply leaves the editor (it stays in the thread and under "earlier drafts"); the panel is ready for the next one.
+    const current = active[0] && active[0].status !== 'sent' ? active[0] : null
+    const lastSent = !current && active[0]?.status === 'sent' ? active[0] : null
+    const history = current ? active.slice(1) : active
     const hasCustomerMsg = true
     const ev = events || []
     const available = ['customer', ev.some((e) => e.kind.startsWith('atoz')) || kase.a_to_z_open ? 'seller_central_atoz' : null, ev.some((e) => e.kind === 'return_request') ? 'seller_central_return' : null, ev.some((e) => e.kind === 'chargeback') || kase.chargeback_open ? 'chargeback_evidence' : null].filter(Boolean)
@@ -803,8 +805,8 @@
         <div id="draft-body" class="p-5">
           ${current ? draftEditor(current, kase) : `
             <div class="text-center py-10 text-slate-500">
-              <i class="fas fa-file-lines text-3xl mb-3 text-slate-300 block"></i>
-              No draft yet. Click <strong>Generate</strong>, or <strong>Write my own reply</strong>.
+              <i class="fas ${lastSent ? 'fa-circle-check text-emerald-400' : 'fa-file-lines text-slate-300'} text-3xl mb-3 block"></i>
+              ${lastSent ? `Reply sent ${fmtDateTime(lastSent.sent_recorded_at)} by ${esc(lastSent.sent_recorded_by_name || '—')}. Nothing to draft until the next message — or click <strong>Generate</strong> / <strong>Write my own reply</strong>.` : 'No draft yet. Click <strong>Generate</strong>, or <strong>Write my own reply</strong>.'}
               <div class="mt-2 text-xs">The AI receives the customer's first name, the thread text (with emails, phones and postcodes redacted) and the case fields — nothing else.</div>
             </div>`}
         </div>
