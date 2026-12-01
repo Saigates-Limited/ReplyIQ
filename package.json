@@ -16,7 +16,7 @@
     "test:e2e": "node tests/run-e2e.mjs"
   },
   "dependencies": {
-    "hono": "^4.13.8",
+    "hono": "^4.13.23",
     "postgres": "^3.4.9"
   },
   "devDependencies": {
