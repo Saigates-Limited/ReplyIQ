@@ -41,6 +41,7 @@ export type CarrierCaseRow = {
   last_carrier_at: string | Date | null
   carrier_reply_type: 'auto_ack' | 'replied' | 'decision' | null
   sla_due_at: string | Date | null
+  claim_from?: string | Date | null
 }
 
 export type Patch = Partial<{
@@ -58,6 +59,7 @@ export type Patch = Partial<{
   next_action: string
   next_due: string | null
   closed_at: Date | null
+  claim_from: Date | null // carrier asked us to wait until then before claiming (migration 0035)
 }>
 
 const num = (v: unknown) => (v == null || v === '' ? null : Number(v))
@@ -107,10 +109,10 @@ export function onClaimSubmitted(k: CarrierCaseRow, at: Date, claimRef: string |
 }
 
 /** A carrier email arrived and was classified. */
-export function onInbound(k: CarrierCaseRow, kind: InboundKind, at: Date, x: { caseRefs?: string[]; claimRef?: string | null; amount?: number | null } = {}): Patch {
+export function onInbound(k: CarrierCaseRow, kind: InboundKind, at: Date, x: { caseRefs?: string[]; claimRef?: string | null; amount?: number | null; waitDays?: number | null } = {}): Patch {
   const c = CARRIERS[k.carrier]
   const refs = mergeRefs(k, x.caseRefs ?? [])
-  const base: Patch = { carrier_refs: refs }
+  const base: Patch = { carrier_refs: refs, ...(kind !== 'claim_if_not_delivered' && kind !== 'auto_ack' && kind !== 'notification' && k.claim_from ? { claim_from: null } : {}) } as Patch
   if (x.claimRef) base.claim_ref = x.claimRef
   const r = refs[refs.length - 1]
   const caseTxt = r ? ` case ${r}` : ''
@@ -129,6 +131,13 @@ export function onInbound(k: CarrierCaseRow, kind: InboundKind, at: Date, x: { c
     case 'decision_lost': {
       const v = num(k.value)
       return { ...base, last_carrier_at: at, carrier_reply_type: 'decision', status: 'claim_form_needed', sla_due_at: null, next_action: `Submit ${c.short} loss claim via ${c.claimRoute}${v ? ` (£${v.toFixed(2)})` : ''}`, next_due: ymd(at) }
+    }
+    case 'claim_if_not_delivered': {
+      // e.g. Royal Mail: "delivered to an incorrect address… asked them to retrieve and redeliver… if not delivered within 72 hours, submit a claim"
+      const until = due(at, x.waitDays ?? 3)
+      const v = num(k.value)
+      return { ...base, last_carrier_at: at, carrier_reply_type: 'replied', status: 'awaiting_carrier', sla_due_at: until, claim_from: until,
+        next_action: `${c.short} retrieving and redelivering${caseTxt} – if not delivered by ${ymd(until)}, submit the loss claim via ${c.claimRoute}${v ? ` (£${v.toFixed(2)})` : ''}`, next_due: ymd(until) }
     }
     case 'decision_delivered':
       return { ...base, last_carrier_at: at, carrier_reply_type: 'decision', status: 'rejected', sla_due_at: null, closed_at: at, next_action: `${c.short} says delivered – share the proof of delivery with the customer, or challenge it`, next_due: null }

@@ -96,7 +96,7 @@ export async function factsFor(sql: Sql, k: any, staffName: string, settings: Ca
 }
 
 // ───────── Writes ─────────
-const PATCH_COLS = ['status', 'carrier_refs', 'claim_ref', 'raised_at', 'last_us_at', 'last_carrier_at', 'carrier_reply_type', 'sla_due_at', 'paid', 'paid_on', 'claimed', 'next_action', 'next_due', 'closed_at'] as const
+const PATCH_COLS = ['status', 'carrier_refs', 'claim_ref', 'raised_at', 'last_us_at', 'last_carrier_at', 'carrier_reply_type', 'sla_due_at', 'paid', 'paid_on', 'claimed', 'next_action', 'next_due', 'closed_at', 'claim_from'] as const
 export async function applyPatch(sql: Sql, id: number, p: Patch & { customer_update_due?: boolean; gmail_thread_id?: string; mailbox_id?: number | null; delivered_on?: string }) {
   const cols = Object.keys(p).filter((k) => (PATCH_COLS as readonly string[]).includes(k) || ['customer_update_due', 'gmail_thread_id', 'mailbox_id', 'delivered_on'].includes(k)) as (keyof typeof p)[]
   if (!cols.length) return
@@ -305,7 +305,7 @@ export async function ingestCarrierMessage(sql: Sql, m: GmailMessage, conn: Gmai
   const summary = ours ? `We emailed ${CARRIERS[carrier].label}: ${subject.slice(0, 100)}` : cls!.summary
   await sql`INSERT INTO carrier_messages (carrier_case_id, direction, kind, from_addr, to_addr, subject, body, summary, extracted, gmail_message_id, rfc_message_id, gmail_thread_id, mailbox_id, sent_at)
     VALUES (${k.id}, ${ours ? 'outbound' : 'inbound'}, ${kind}, ${fromAddr}, ${toAddr}, ${subject.slice(0, 500)}, ${topOfEmail(body).slice(0, 20000)}, ${summary},
-            ${sql.json({ caseRefs, trackings, claimRef: cls?.claimRef ?? null, amount: cls?.amount ?? null })}, ${m.id}, ${rfc}, ${m.threadId}, ${conn.id}, ${at})
+            ${sql.json({ caseRefs, trackings, claimRef: cls?.claimRef ?? null, amount: cls?.amount ?? null, waitDays: cls?.waitDays ?? null })}, ${m.id}, ${rfc}, ${m.threadId}, ${conn.id}, ${at})
     ON CONFLICT (gmail_message_id) DO NOTHING`
 
   // Status: only move forward on mail newer than what we already know (imports can arrive out of order)
@@ -315,15 +315,15 @@ export async function ingestCarrierMessage(sql: Sql, m: GmailMessage, conn: Gmai
     else await applyPatch(sql, k.id, { raised_at: k.raised_at ?? at })
   } else {
     const fresh = +at >= latestKnown
-    const patch: any = fresh || cls!.kind === 'auto_ack' ? onInbound(k, cls!.kind, at, { caseRefs, claimRef: cls!.claimRef, amount: cls!.amount }) : { carrier_refs: [...new Set([...(k.carrier_refs ?? []), ...caseRefs])] }
+    const patch: any = fresh || cls!.kind === 'auto_ack' ? onInbound(k, cls!.kind, at, { caseRefs, claimRef: cls!.claimRef, amount: cls!.amount, waitDays: cls!.waitDays }) : { carrier_refs: [...new Set([...(k.carrier_refs ?? []), ...caseRefs])] }
     // News the customer should hear about (only from a fresh email, so a backfill doesn't re-raise old news)
-    if (fresh && k.case_id && ['decision_lost', 'decision_delivered'].includes(cls!.kind)) patch.customer_update_due = true
+    if (fresh && k.case_id && ['decision_lost', 'claim_if_not_delivered', 'decision_delivered'].includes(cls!.kind)) patch.customer_update_due = true
     patch.gmail_thread_id = m.threadId
     patch.mailbox_id = conn.id
     await applyPatch(sql, k.id, patch)
     // Customer timeline: decisions and meaningful replies (not auto-acks or tracking notifications)
     // (claims, payouts and requests for information are between us and the carrier, so they stay off the customer timeline)
-    if (fresh && ['holding_reply', 'decision_lost', 'decision_delivered', 'escalation'].includes(cls!.kind)) await mirrorToCustomerCase(sql, k, customerFacing(cls!.kind, carrier, k.tracking, cls!.amount), at)
+    if (fresh && ['holding_reply', 'decision_lost', 'claim_if_not_delivered', 'decision_delivered', 'escalation'].includes(cls!.kind)) await mirrorToCustomerCase(sql, k, customerFacing(cls!.kind, carrier, k.tracking, cls!.amount), at)
   }
   return 'new'
 }
@@ -336,6 +336,7 @@ function customerFacing(kind: InboundKind, carrier: CarrierId, tracking: string 
     case 'holding_reply': return `${c} is investigating the parcel${t} and has asked its delivery office for details.`
     case 'info_request': return `${c} asked us for more information about the parcel${t}. Internal step; nothing to tell the customer yet.`
     case 'decision_lost': return `${c} has confirmed the parcel${t} could not be traced and is treated as lost. We are submitting a claim to ${c}.`
+    case 'claim_if_not_delivered': return `${c} says the parcel${t} went to the wrong address and has asked its delivery office to retrieve and redeliver it. If it is not delivered correctly in the next few working days, we will claim from ${c}.`
     case 'decision_delivered': return `${c} says the parcel${t} was delivered (proof of delivery / GPS on their system).`
     case 'decision_rejected': return `${c} has declined our investigation or claim for the parcel${t}.`
     case 'claim_settled': return `${c} has settled our claim for the parcel${t}${amount != null ? ` (£${amount.toFixed(2)} paid to us)` : ''}. Internal: this is between us and ${c}.`
@@ -378,9 +379,26 @@ export async function syncCarrierMail(env: Bindings, sql: Sql, opts: { lookbackD
   return out
 }
 
+/**
+ * The carrier asked us to wait before claiming (e.g. Royal Mail: "if not delivered correctly within 72 hours, submit a
+ * claim") and nothing has changed since: the parcel is now due a claim. Logged as a status change, which also starts the
+ * "lodge claim" KPI clock. If the parcel turned up, staff close the case before the date and nothing happens.
+ */
+export async function claimWaitsOver(sql: Sql) {
+  const due = await sql`UPDATE carrier_cases SET status = 'claim_form_needed', sla_due_at = NULL, claim_from = NULL, next_due = (now() AT TIME ZONE 'Europe/London')::date,
+      next_action = 'Not redelivered in time – submit the loss claim'
+    WHERE status = 'awaiting_carrier' AND claim_from IS NOT NULL AND claim_from < now() RETURNING id, carrier`
+    .catch((e: any) => { if (/column .* does not exist/.test(String(e?.message))) return [] as any[]; throw e })
+  for (const k of due as any[])
+    await sql`INSERT INTO carrier_messages (carrier_case_id, direction, kind, body, summary, extracted)
+              VALUES (${k.id}, 'note', 'status_change', 'Carrier wait period over – parcel not redelivered', ${`${CARRIERS[k.carrier as CarrierId]?.short ?? 'Carrier'}'s wait period has passed: submit the claim`}, ${sql.json({ to: 'claim_form_needed' } as any)})`
+  return due.length
+}
+
 /** Cron housekeeping (database only, never sends): prepare the next email for every parcel that needs one. */
 export async function prepareDueDrafts(sql: Sql) {
   const settings = await getSettings(sql)
+  await claimWaitsOver(sql)
   const open = await sql`SELECT * FROM carrier_cases WHERE status NOT IN ('paid','partially_paid','rejected','closed')`
   let made = 0
   for (const k of open as any[]) {
