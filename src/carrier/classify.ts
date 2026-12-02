@@ -4,7 +4,7 @@
 import { carrierFromAddress, findTrackings, type CarrierId } from './carriers'
 
 export type InboundKind =
-  | 'auto_ack' | 'holding_reply' | 'info_request' | 'decision_lost' | 'decision_delivered' | 'decision_rejected'
+  | 'auto_ack' | 'holding_reply' | 'info_request' | 'decision_lost' | 'claim_if_not_delivered' | 'decision_delivered' | 'decision_rejected'
   | 'claim_settled' | 'escalation' | 'notification' | 'other'
 
 export type Classified = {
@@ -14,6 +14,7 @@ export type Classified = {
   caseRefs: string[]
   claimRef: string | null
   amount: number | null // money the carrier says it is paying
+  waitDays: number | null // claim_if_not_delivered: working days the carrier asked us to wait before claiming
   summary: string // one line, no personal data
 }
 
@@ -22,6 +23,7 @@ const KIND_LABEL: Record<InboundKind, string> = {
   holding_reply: 'Holding reply – investigating',
   info_request: 'Asked us for information',
   decision_lost: 'Confirmed lost – submit a claim',
+  claim_if_not_delivered: 'Retrieving / redelivering – claim if not delivered in time',
   decision_delivered: 'Says the item was delivered',
   decision_rejected: 'Declined',
   claim_settled: 'Claim settled',
@@ -67,16 +69,23 @@ export function classifyCarrierEmail(from: string, subject: string, body: string
   else if (has(/t2 case review|second[- ]tier|escalat(?:ed|ion) (?:team|to)|passed (?:this|your case) to (?:our|the) (?:escalation|specialist|claims) team/)) kind = 'escalation'
   else if (has(/(?:please|could you|can you|kindly)\s+(?:\w+\s+){0,3}(?:provide|send|confirm|supply|advise|let us know)|we (?:will )?(?:need|require) (?:the|a|some|further)|in order to (?:progress|proceed|investigate)[^.]{0,60}(?:need|require|provide)|is the (?:correct|full) (?:parcel|tracking) number|unmonitored (?:inbox|mailbox)|this (?:mailbox|inbox) is not monitored/)) kind = 'info_request'
   else if (has(/outside (?:of )?(?:our|the) (?:claim )?(?:timescales?|time ?frame|time limit)|too old to (?:investigate|claim)|unable to (?:accept|consider|process) (?:a |your |the )?claim|claim (?:has been|is|was) (?:declined|rejected|unsuccessful)|not (?:eligible|able) (?:for|to offer) compensation/)) kind = 'decision_rejected'
+  else if (has(/retriev|re-?deliver|re-?route|return (?:it|the (?:item|parcel)) to/) && has(/if (?:this|it|the (?:item|parcel)) (?:hasn'?t|has not|is not|isn'?t|was not|wasn'?t|does not|doesn'?t)[^.]{0,40}(?:deliver|arrive|receiv)[^.]{0,40}within \d+ (?:working )?(?:hours|days)/)) kind = 'claim_if_not_delivered'
   else if (has(/(?:classed|treated|considered|recorded) as lost|consider a claim for (?:loss|compensation)|(?:submit|make|raise) (?:a|your) claim|royalmail\.com\/(?:business)?claims|please (?:use|complete) (?:our|the) claims? (?:form|process|portal)|has not reached a location that we are able to contact/)) kind = 'decision_lost'
   else if (has(/will make enquiries|we(?:'ll| will) (?:update|contact|be in touch with) you|raised (?:this |an enquiry )?with (?:the )?(?:delivery office|local|depot|mail centre)|currently investigating|investigation is (?:under ?way|ongoing|in progress)|within \d+ working days/)) kind = 'holding_reply'
   else if (has(/(?:item|parcel) (?:was|has been) (?:successfully )?delivered|proof of delivery (?:shows|confirms)|(?:gps|co-?ordinates)[^.]{0,80}(?:close proximity|match|at the (?:delivery )?address)|delivered (?:correctly|to the correct address)|signed for by/)) kind = 'decision_delivered'
 
   const amount = kind === 'claim_settled' && amounts.length ? Math.max(...amounts) : null
+  // "within 72 hours" → 3 working days; "within 5 working days" → 5
+  let waitDays: number | null = null
+  if (kind === 'claim_if_not_delivered') {
+    const w = lower.match(/within (\d+) (working )?(hours|days)/)
+    waitDays = w ? Math.max(1, w[3] === 'hours' ? Math.ceil(Number(w[1]) / 24) : Number(w[1])) : 3
+  }
   const summary = [
     KIND_LABEL[kind],
     amount != null ? `£${amount.toFixed(2)}` : null,
     claimRef,
     caseRefs.length ? `case ${caseRefs[caseRefs.length - 1]}` : null,
   ].filter(Boolean).join(' · ')
-  return { carrier, kind, trackings, caseRefs, claimRef, amount, summary }
+  return { carrier, kind, trackings, caseRefs, claimRef, amount, waitDays, summary }
 }

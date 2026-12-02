@@ -163,3 +163,23 @@ test('templates fill facts and list what is missing', () => {
   assert.match(pack.body, /Value claimed: £289.00/)
   assert.equal(compose('investigation', { ...facts, carrier: 'fedex' }).missing[0].startsWith('FedEx email address'), true)
 })
+
+// Royal Mail, 1 Dec 2026 (XM424672948GB): wrong address, being retrieved; claim only if not redelivered within 72 hours
+const RM_REDELIVER = `Dear Kuldeep, Case Number: 16091618 Tracking reference: XM424672948GB Thank you for getting in touch with Royal Mail. I've tracked your item internally and unfortunately this does look to have been delivered to an incorrect address I'm afraid. I have sent a report over to the delivery office responsible for this delivery for them to investigate. I've also requested for them to attempt to retrieve the package and redeliver it. If this hasn't been delivered correctly within 72 hours we would advise to submit a claim for loss - Account Claims. Kind regards, Business Team`
+
+test('"retrieve and redeliver, claim if not delivered within 72 hours" is a wait, not a claim now', () => {
+  const c = classifyCarrierEmail('business.customer.service@royalmail.com', 'RE: Urgent Delivery Investigation - XM424672948GB', RM_REDELIVER)
+  assert.equal(c.kind, 'claim_if_not_delivered')
+  assert.equal(c.waitDays, 3)
+  const k: CarrierCaseRow = { id: 1, carrier: 'royal_mail', tracking: 'XM424672948GB', status: 'awaiting_carrier', value: 319, claimed: null, paid: null, carrier_refs: ['16091618'],
+    claim_ref: null, raised_at: '2026-11-27T16:56:00Z', last_us_at: '2026-11-27T16:56:00Z', last_carrier_at: null, carrier_reply_type: 'auto_ack', sla_due_at: '2026-12-02T23:59:59Z' }
+  const p = onInbound(k, c.kind, new Date('2026-12-01T13:11:00Z'), { caseRefs: c.caseRefs, waitDays: c.waitDays })
+  assert.equal(p.status, 'awaiting_carrier')
+  assert.equal(p.next_due, '2026-12-04') // Tue + 3 working days
+  assert.equal(+p.claim_from!, +p.sla_due_at!)
+  assert.match(p.next_action!, /if not delivered by 2026-12-04, submit the loss claim/)
+  // a plain "submit a claim" is still a claim now
+  assert.equal(classifyCarrierEmail('business.customer.service@royalmail.com', 'RE: x', 'As there has been no further movement I have to advise you to proceed to claims. You can submit a claim at royalmail.com/claims').kind, 'decision_lost')
+  // a later decision clears the wait
+  assert.equal(onInbound({ ...k, claim_from: '2026-12-04T23:59:59Z' }, 'decision_delivered', new Date('2026-12-03T10:00:00Z')).claim_from, null)
+})
