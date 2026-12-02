@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import postgres from 'postgres'
 import worker from '../src/index'
 import { encryptToken } from '../src/gmail'
+import { claimWaitsOver } from '../src/carrier/service'
 
 const DB = process.env.DATABASE_URL || 'postgres://replyiq:replyiq_dev@localhost:5432/replyiq'
 const env: any = { DATABASE_URL: DB, GOOGLE_CLIENT_ID: 't', GOOGLE_CLIENT_SECRET: 'x', TOKEN_ENC_KEY: Buffer.alloc(32, 7).toString('base64'), ASSETS: { fetch: async () => new Response('') } }
@@ -141,6 +142,18 @@ async function main() {
   ;[row] = await sql`SELECT customer_told_at FROM carrier_cases WHERE id = ${ccId}`; assert.ok(row.customer_told_at)
   r = await api('GET', '/api/carrier/kpis'); assert.equal(r.data.steps.find((x: any) => x.step === 'customer').on_time, 1)
   step('carrier news → customer told is timed and scored')
+
+  console.log('7. Carrier asked us to wait before claiming (migration 0035)')
+  const [w] = await sql`INSERT INTO carrier_cases (carrier, tracking, order_id, issue, status, source, assigned_to, claim_from, sla_due_at)
+    VALUES ('royal_mail', 'XM424672948GB', '203-9048073-2315514', 'delivered_not_received', 'awaiting_carrier', 'manual', ${agent.id}, now() + interval '1 day', now() + interval '1 day') RETURNING id`
+  assert.equal(await claimWaitsOver(sql as any), 0)
+  await sql`UPDATE carrier_cases SET claim_from = now() - interval '1 minute' WHERE id = ${w.id}`
+  assert.equal(await claimWaitsOver(sql as any), 1)
+  ;[row] = await sql`SELECT status, claim_from, next_action FROM carrier_cases WHERE id = ${w.id}`
+  assert.equal(row.status, 'claim_form_needed'); assert.equal(row.claim_from, null)
+  r = await api('GET', '/api/carrier/kpis')
+  assert.ok(r.data.due.concat(r.data.misses).some((i: any) => i.step === 'claim' && i.tracking === 'XM424672948GB'))
+  step('wait over → "Claim to submit", and the lodge-claim KPI clock starts then (not when Royal Mail first replied)')
 
   console.log('\nAll carrier KPI end-to-end checks passed.')
   await sql.end()

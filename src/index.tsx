@@ -171,6 +171,7 @@ app.get('/api/settings/migrations', async (c) => {
       ['0029_shopify', 'table', 'shopify_actions'],
       ['0030_carrier_kpis', 'column', 'carrier_cases', 'order_id_requested_at'],
       ['0031_return_labels', 'table', 'return_labels'],
+      ['0035_claim_wait', 'column', 'carrier_cases', 'claim_from'],
     ]
     const tables = new Set((await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`).map((r: any) => r.table_name))
     const cols = new Set((await sql`SELECT table_name || '.' || column_name AS k FROM information_schema.columns WHERE table_schema = 'public'`).map((r: any) => r.k))
