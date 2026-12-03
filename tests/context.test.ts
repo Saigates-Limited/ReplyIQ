@@ -97,3 +97,11 @@ test('AI input says when a return label is already attached', async () => {
   const q: any = buildPayload({ ...kase } as any, [{ direction: 'inbound', body: 'hi', sent_at: new Date().toISOString(), sender: 'x', kind: 'message' } as any], [] as any)
   assert.match(JSON.stringify(q), /"return_label":"none"/)
 })
+
+test('repeat warning ignores the return checklist (it must be in every return reply)', async () => {
+  const { repeatedFromEarlier } = await import('../src/sendGuards')
+  const earlier = [{ body: 'Before sending it, please remove your SIM card, any passcode, and your Apple ID/iCloud/Find My, switch the phone off and package it securely.', sent_at: new Date().toISOString() }]
+  assert.equal(repeatedFromEarlier('Before sending it, please remove your SIM card, any passcode, and your Apple ID/iCloud/Find My, switch the phone off and package it securely.', earlier).length, 0)
+  const other = [{ body: 'Our technicians will inspect the speaker and screen carefully and confirm the next steps with you.', sent_at: new Date().toISOString() }]
+  assert.equal(repeatedFromEarlier('Our technicians will inspect the speaker and screen carefully and confirm the next steps with you.', other).length, 1)
+})

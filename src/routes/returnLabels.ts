@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
 import { listConnections, GmailQuotaError } from '../gmail'
-import { syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, COUNTDOWN_DAYS, COUNTDOWN_WHERE, countdown, recordTrackingCheck, markClosedOnAmazon, backfillUploaded, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
+import { settleSentLabels, syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, COUNTDOWN_DAYS, COUNTDOWN_WHERE, countdown, recordTrackingCheck, markClosedOnAmazon, backfillUploaded, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
 
 export const returnLabelsApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
 const SELLER_CENTRAL = 'https://sellercentral.amazon.co.uk'
@@ -27,6 +27,7 @@ returnLabelsApi.get('/', async (c) => {
     : view === 'all' ? `l.status <> 'void'` : `l.status IN ('requested','new','ready','unmatched')`
   const sql = getDb(c.env)
   try {
+    await settleSentLabels(sql)
     const rows: any[] = await sql.unsafe(`SELECT ${COLS} ${FROM} WHERE ${where} ORDER BY ${view === 'countdown' ? 'l.uploaded_at' : 'l.created_at'} ASC LIMIT 300`)
     for (const r of rows) if (r.uploaded_at) Object.assign(r, { countdown: countdown(new Date(r.uploaded_at)) })
     return c.json({ rows, origin: new URL(c.req.url).origin, countdown_days: COUNTDOWN_DAYS })
@@ -37,6 +38,7 @@ returnLabelsApi.get('/', async (c) => {
 returnLabelsApi.get('/summary', async (c) => {
   const sql = getDb(c.env)
   try {
+    await settleSentLabels(sql)
     const [r] = await sql`SELECT COUNT(*) FILTER (WHERE status = 'requested')::int AS requested, COUNT(*) FILTER (WHERE status = 'new')::int AS new, COUNT(*) FILTER (WHERE status = 'ready')::int AS ready,
                                  COUNT(*) FILTER (WHERE status = 'unmatched')::int AS unmatched FROM return_labels`
     const open = await sql.unsafe(`SELECT l.uploaded_at FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id WHERE ${COUNTDOWN_WHERE}`).catch(() => [] as any[])

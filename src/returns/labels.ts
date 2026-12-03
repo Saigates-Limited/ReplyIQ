@@ -193,7 +193,7 @@ export async function attachLabelToCase(sql: Sql, labelId: number, caseId: numbe
 /** Record that the label was saved on the Amazon return (by staff, or by Claude in the browser). */
 export async function markUploaded(sql: Sql, labelId: number, userId: number, via: 'staff' | 'claude_browser') {
   const [r] = await sql`UPDATE return_labels SET status = 'uploaded', uploaded_at = now(), uploaded_by = ${userId}, uploaded_via = ${via}
-                        WHERE id = ${labelId} AND status IN ('ready','uploaded') RETURNING id`
+                        WHERE id = ${labelId} AND status IN ('ready','attached','uploaded') RETURNING id`
   return !!r
 }
 
@@ -245,4 +245,19 @@ export async function backfillUploaded(sql: Sql, orderId: string, tracking: stri
                           VALUES (${orderId}, ${ret?.id ?? null}, ${tracking}, 'upload', 'uploaded', ${userId}, ${at}, ${at}, ${at}, ${userId}, 'staff') RETURNING id`
   if (ret && !ret.return_tracking) await sql`UPDATE returns SET return_tracking = ${tracking}, updated_at = now() WHERE id = ${ret.id}`
   return { id: row.id, existing: false }
+}
+
+/**
+ * A label attached to a case's reply has gone to the customer once that reply is sent (sending removes the PDF from the
+ * waiting files). If it was still 'ready' (the order also has an Amazon return), it becomes 'attached' and leaves To do:
+ * some Amazon returns (e.g. "Pending refund" with an unpaid label) cannot take an upload. A label still needed on an Amazon
+ * "Pending label" return is picked up from Amazon's list in the morning run and can still be marked Saved on Amazon.
+ */
+export async function settleSentLabels(sql: Sql) {
+  return sql`UPDATE return_labels l SET status = 'attached'
+    WHERE l.status = 'ready' AND l.attach_case_id IS NOT NULL AND l.attached_at IS NOT NULL AND l.tracking_number IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM draft_files f WHERE f.case_id = l.attach_case_id AND f.filename LIKE '%' || l.tracking_number || '%')
+      AND EXISTS (SELECT 1 FROM messages m WHERE m.case_id = l.attach_case_id AND m.direction = 'outbound'
+                  AND m.kind IS DISTINCT FROM 'event' AND m.sent_at > l.attached_at)
+    RETURNING l.id`.catch(() => [] as any[])
 }

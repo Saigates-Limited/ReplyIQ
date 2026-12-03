@@ -60,6 +60,8 @@ export async function markDraftsSentFromCopy(sql: Sql, caseId: number, copyText:
 const STOCK = [/^dear\b/, /^hi\b/, /^hello\b/, /^thank you for (your|the) (message|patience|reply|response)/, /^we understand your concern/,
   /^if you need any further help/, /^kind regards/, /^customer support team/, /^we'?re sorry to hear/, /^we are sorry to hear/]
 
+const CHECKLIST = /\b(sim card|find my|icloud|apple id|apple account|passcode|proof of postage|package (it|the phone|the device)? ?securely|pack it securely|factory reset|switch the phone off|back up)\b/
+
 /** Sentences of 8+ words that already went out word for word in an earlier reply on this case. */
 export function repeatedFromEarlier(draft: string, earlier: { body: string; sent_at: string | Date }[]) {
   const sentences = String(draft || '').split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter((s) => words(s).length >= 8)
@@ -67,6 +69,8 @@ export function repeatedFromEarlier(draft: string, earlier: { body: string; sent
   for (const s of sentences) {
     const w = words(s), n = w.join(' ')
     if (STOCK.some((r) => r.test(n))) continue
+    // The return checklist is required in every reply that arranges a return (reply_instructions.md), so repeating it is expected.
+    if (CHECKLIST.test(n)) continue
     // The whole sentence, or any run of 10 identical words inside it (a reworded opening around the same long phrase).
     const runs = w.length <= 10 ? [n] : Array.from({ length: w.length - 9 }, (_, i) => w.slice(i, i + 10).join(' '))
     const hit = earlier.find((m) => { const e = ' ' + words(m.body).join(' ') + ' '; return runs.some((r) => e.includes(' ' + r + ' ')) })
