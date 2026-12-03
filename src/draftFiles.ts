@@ -71,3 +71,13 @@ export function saysFileAttached(text: string): boolean {
     /\b(?:i|we) (?:have |'ve )?(?:also )?attached\b/.test(t) ||
     /\b(?:we )?(?:enclose|enclosed)\b/.test(t)
 }
+
+/** Tracking number of a Royal Mail return label PDF waiting to go with the next reply on this case (ReplyIQ "Return label"), or null. */
+export async function pendingReturnLabel(sql: Sql, caseId: number): Promise<string | null> {
+  if (!(await hasDraftFiles(sql))) return null
+  const [f] = await sql`SELECT f.filename FROM draft_files f LEFT JOIN drafts d ON d.id = f.draft_id
+    WHERE f.case_id = ${caseId} AND f.filename LIKE 'Royal_Mail_return_label_%'
+      AND (f.draft_id IS NULL OR d.status IN ('draft','pending_approval','approved'))
+    ORDER BY f.id DESC LIMIT 1`.catch(() => [] as any[])
+  return f ? (String(f.filename).match(/[A-Z]{2}\d{9}GB/i)?.[0]?.toUpperCase() ?? 'attached') : null
+}

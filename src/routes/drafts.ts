@@ -6,7 +6,7 @@ import { loadActiveRules } from '../kb'
 import { loadCurrentPrompt } from '../systemPrompt'
 import { statusAfterSend } from '../caseOps'
 import { reviewInContext, openFindings, CONTEXT_RULES } from '../contextCheck'
-import { adoptFiles, hasDraftFiles } from '../draftFiles'
+import { adoptFiles, hasDraftFiles, pendingReturnLabel } from '../draftFiles'
 import { repeatFinding } from '../sendGuards'
 import { decideManager, getApprovalSettings, saveApprovalSettings, hasStaffSendCols, staffRoutineVerdict } from '../approval'
 
@@ -71,6 +71,7 @@ async function createDraft(env: Bindings, sql: Sql, caseId: number, userId: numb
   if (mode === 'customer' && !messages.some((m) => m.direction === 'inbound' && m.kind !== 'event'))
     return { error: 'No customer message on this case to reply to. Use a Seller Central mode instead.', status: 400 as const }
 
+  if (mode === 'customer') kase.return_label_attached = await pendingReturnLabel(sql, caseId)
   const kbRules = await loadActiveRules(sql, mode)
   const promptVersion = await loadCurrentPrompt(sql)
   const { result, payload, kbRuleIds } = await generateDraft(env, kase, messages, { events, mode, kbRules, customPrompt: promptVersion?.body, revision })
