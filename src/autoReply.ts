@@ -14,7 +14,7 @@ import { loadCurrentPrompt } from './systemPrompt'
 import { reviewInContext, openFindings } from './contextCheck'
 import { decideManager } from './approval'
 import { repeatFinding, findAlreadySent, repeatedFromEarlier } from './sendGuards'
-import { saysFileAttached } from './draftFiles'
+import { saysFileAttached, pendingReturnLabel } from './draftFiles'
 import { statusAfterSend } from './caseOps'
 import { listConnections, accessToken, sendReply } from './gmail'
 import { REFUND_MAILBOX } from './returns/refunds'
@@ -156,6 +156,7 @@ async function loadThread(sql: Sql, caseId: number): Promise<Thread | null> {
   for (const m of messages as any[]) m.attachments = atts.filter((a) => a.message_id === m.id)
   const events = await sql<EventRow[]>`SELECT kind, status, amount, currency, received_at, deadline_at, return_reason, customer_comment, authorisation, policy_check, item_description
     FROM amazon_events WHERE case_id = ${caseId} AND kind <> 'refund_initiated' ORDER BY received_at ASC`
+  kase.return_label_attached = await pendingReturnLabel(sql, caseId).catch(() => null)
   return { kase, messages, events }
 }
 

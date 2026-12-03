@@ -89,3 +89,11 @@ test('safety warning: common wordings count as telling the customer to stop', ()
   assert.equal(has('Please keep it powered off until it reaches us.'), false)
   assert.equal(has('Please post the phone back to us.'), true)
 })
+
+test('AI input says when a return label is already attached', async () => {
+  const { buildPayload } = await import('../src/ai')
+  const p: any = buildPayload({ ...kase, return_label_attached: 'XF744948954GB' } as any, [{ direction: 'inbound', body: 'The link does not work', sent_at: new Date().toISOString(), sender: 'Melanie', kind: 'message' } as any], [] as any)
+  assert.match(JSON.stringify(p), /return_label[^}]*ATTACHED[^}]*XF744948954GB/)
+  const q: any = buildPayload({ ...kase } as any, [{ direction: 'inbound', body: 'hi', sent_at: new Date().toISOString(), sender: 'x', kind: 'message' } as any], [] as any)
+  assert.match(JSON.stringify(q), /"return_label":"none"/)
+})

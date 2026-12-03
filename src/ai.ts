@@ -37,6 +37,8 @@ export type CaseRow = {
   // Saisales.co.uk (Shopify) — migration 0029. shopify_order is the NON-PII summary from shopify.ts → orderFacts().
   channel?: 'amazon' | 'shopify' | string | null
   shopify_order?: Record<string, unknown> | null
+  // Royal Mail return label PDF already attached to the next reply (draftFiles.pendingReturnLabel); set by the caller.
+  return_label_attached?: string | null
 }
 
 export const isSaisales = (k: Pick<CaseRow, 'channel'> | null | undefined) => k?.channel === 'shopify'
@@ -75,6 +77,7 @@ State: what was ordered, dispatch/delivery with carrier and tracking (use [TRACK
 No greeting to the customer, no sign-off to the customer. Plain text, under 250 words. Set needs_manager to true. Put any missing facts the agent must fill in under staff_notes.`,
   seller_central_return: `MODE: RETURN REQUEST HANDLING (for pasting into Seller Central / internal handling notes — NOT an email to the customer).
 Using the return reason and comment in AMAZON EVENTS, write: (1) a one-paragraph note for Seller Central authorising or commenting on the return, and (2) under staff_notes the internal checklist (expected condition, inspection points, refund timing).
+If the case input shows return_label = ATTACHED, the prepaid Royal Mail return label is already attached to this reply: say "Your prepaid Royal Mail return label is attached", tell them to print it (or show the QR code at a Post Office to have it printed), and include the return checklist sentence. Do not send the returns portal link and never say we will create or send a label.
 If the case input shows battery_flag = yes or the return reason mentions heat/overheating/swelling, apply the Safety rule: the customer must be told to avoid using and charging the phone, the return goes through our Royal Mail portal, set urgency high. A battery/heat case does not by itself need a manager.
 Plain text. No invented facts.`,
   chargeback_evidence: `MODE: CHARGEBACK EVIDENCE (a representation to Amazon for a card chargeback — NOT an email to the customer).
@@ -171,6 +174,7 @@ export function buildPayload(kase: CaseRow, messages: MessageRow[], opts: { even
     chargeback_open: yn(kase.chargeback_open ?? null),
     battery_flag: yn(kase.battery_flag ?? null),
     sales_channel: isSaisales(kase) ? 'Saisales.co.uk (our own website)' : 'Amazon UK',
+    return_label: kase.return_label_attached ? `ATTACHED to this reply (Royal Mail Tracked Returns, ${kase.return_label_attached})` : 'none',
   }
   const stamp = (v: string | null | undefined) => (v ? new Date(v).toISOString().slice(0, 16).replace('T', ' ') : 'unknown')
   const fromOf = (m: MessageRow) => {
