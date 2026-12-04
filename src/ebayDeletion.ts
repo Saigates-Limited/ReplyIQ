@@ -69,7 +69,7 @@ export async function verifyWithKey(pem: string, digest: string, signatureB64: s
   const der = b64(pem.replace(/-----(BEGIN|END) PUBLIC KEY-----/g, '').replace(/\s+/g, ''))
   const key = await crypto.subtle.importKey('spki', der, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
   const hash = /256/.test(digest) ? 'SHA-256' : 'SHA-1'
-  return crypto.subtle.verify({ name: 'ECDSA', hash }, key, derToRaw(b64(signatureB64)) as BufferSource, new TextEncoder().encode(body))
+  return crypto.subtle.verify({ name: 'ECDSA', hash }, key, derToRaw(b64(signatureB64)) as Uint8Array<ArrayBuffer>, new TextEncoder().encode(body))
 }
 
 export async function verifyEbaySignature(env: Bindings, header: string | null | undefined, body: string): Promise<boolean> {
