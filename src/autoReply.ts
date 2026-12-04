@@ -19,13 +19,15 @@ import { statusAfterSend } from './caseOps'
 import { listConnections, accessToken, sendReply } from './gmail'
 import { REFUND_MAILBOX } from './returns/refunds'
 import { getSaisalesSettings } from './saisales'
+import { sendEbayMessage } from './ebay'
 import { loadHolidays, closedSpellStart, longDate, londonDate, nextWorkingDay, closedReason, inReplyWindow, holdingPlan, type Holidays } from './closedDays'
 
 export const CHANNELS = ['amazon', 'shopify', 'refurbed', 'ebay'] as const
 export type Channel = (typeof CHANNELS)[number]
 // Channels whose customer messages reach ReplyIQ today. The others can be switched on once their integration is built.
-// Shopify = Saisales.co.uk customer mail (migration 0029); it stays off until a manager ticks it under Closed-day replies.
-export const CONNECTED_CHANNELS: Channel[] = ['amazon', 'shopify']
+// Shopify = Saisales.co.uk customer mail (migration 0029); eBay = eBay buyer messages (migration 0036). Both stay off until a
+// manager ticks them under Closed-day replies.
+export const CONNECTED_CHANNELS: Channel[] = ['amazon', 'shopify', 'ebay']
 
 export type AutoReplySettings = {
   enabled: boolean
@@ -76,6 +78,7 @@ export async function saveAutoReplySettings(sql: Sql, patch: Partial<AutoReplySe
 /** Which channel a case belongs to: Amazon buyer messages (the marketplace relay address) or Saisales.co.uk (cases.channel). */
 export function channelOf(k: { source?: string | null; customer_reply_to?: string | null; channel?: string | null }): Channel | null {
   if (k.channel === 'shopify') return 'shopify'
+  if (k.channel === 'ebay') return 'ebay'
   if (/@marketplace\.amazon\./i.test(String(k.customer_reply_to ?? ''))) return 'amazon'
   return null
 }
@@ -117,7 +120,7 @@ async function holdingReply(env: Bindings, k: CaseRow, messages: MessageRow[], e
   const fallback = (problems: string[]) => ({ text: holdingTemplate(k, reopens, returnsNote, safety, followUp), source: 'template' as const, problems })
   if (!env.OPENAI_API_KEY) return fallback(['no model key'])
   const payload = buildPayload(k, messages, { events }) // same redaction as drafting: no surname, email, phone or address
-  const system = `You write one short email for ${k.channel === 'shopify' ? 'Saisales.co.uk Customer Support to a customer of our own website (never mention Amazon)' : 'Saigates Customer Support to an Amazon UK buyer'}. Clear UK English, warm and personal, no em dashes. Write as the team: "we", never "I".
+  const system = `You write one short email for ${k.channel === 'shopify' ? 'Saisales.co.uk Customer Support to a customer of our own website (never mention Amazon)' : k.channel === 'ebay' ? 'Customer Support to an eBay buyer, sent as an eBay message (never mention Amazon; no links, email addresses or phone numbers; under 1,200 characters)' : 'Saigates Customer Support to an Amazon UK buyer'}. Clear UK English, warm and personal, no em dashes. Write as the team: "we", never "I".
 The buyer's message needs a decision from a member of the team, who will reply in full by ${longDate(reopens)}. Today is ${longDate(londonDate(new Date()))}.
 Write 50 to 110 words that:
 - start "Dear <first name>," (or "Dear Customer," if no first name);
@@ -193,6 +196,26 @@ async function insertDraft(sql: Sql, caseId: number, f: { lane: string; text: st
 /** Send a saved draft threaded on the customer's conversation: Amazon cases through the Amazon-registered mailbox,
  *  Saisales cases through the mailbox the email arrived in, as the Saisales address. */
 async function sendDraft(env: Bindings, sql: Sql, kase: CaseRow, draftId: number, text: string, opts: { setAwaiting: boolean }) {
+  // eBay: the reply goes back into the buyer's eBay conversation (Message API), never by email.
+  const ebayConv = kase.channel === 'ebay' ? (kase as any).ebay_conversation_id as string | null : null
+  if (kase.channel === 'ebay') {
+    if (!ebayConv) throw new Error('this eBay case has no eBay conversation')
+    const claimed = await sql`UPDATE drafts SET status = 'sending', updated_at = now() WHERE id = ${draftId} AND status = 'draft' RETURNING id`
+    if (!claimed.length) throw new Error('draft already being sent')
+    try {
+      const sent = await sendEbayMessage(env, sql, ebayConv, text)
+      await sql.begin(async (tx: any) => {
+        await tx`UPDATE drafts SET status = 'sent', sent_via = 'ebay', sent_ebay_message_id = ${sent.messageId}, sent_recorded_at = now(), updated_at = now() WHERE id = ${draftId}`
+        await tx`INSERT INTO messages (case_id, direction, sender, body, ebay_message_id, sent_at)
+                 VALUES (${kase.id}, 'outbound', 'Saigates (eBay, closed-day reply)', ${text}, ${sent.messageId}, now())`
+        if (opts.setAwaiting) await statusAfterSend(tx, kase.id, false, draftId)
+      })
+      return sent.messageId
+    } catch (e) {
+      await sql`UPDATE drafts SET status = 'draft', updated_at = now() WHERE id = ${draftId} AND status = 'sending'`
+      throw e
+    }
+  }
   const conns = await listConnections(sql)
   const saisales = kase.channel === 'shopify'
   const ss = saisales ? await getSaisalesSettings(sql) : null
@@ -232,7 +255,7 @@ export async function dueCases(sql: Sql, since: Date, now: Date, settings: AutoR
     FROM cases c
     JOIN LATERAL (SELECT m.id, m.direction, m.kind, m.sent_at FROM messages m WHERE m.case_id = c.id AND m.kind IS DISTINCT FROM 'event'
                   ORDER BY m.sent_at DESC, m.id DESC LIMIT 1) lm ON TRUE
-    WHERE c.archived_at IS NULL AND c.gmail_thread_id IS NOT NULL AND c.customer_reply_to IS NOT NULL
+    WHERE c.archived_at IS NULL AND ((c.gmail_thread_id IS NOT NULL AND c.customer_reply_to IS NOT NULL) OR to_jsonb(c)->>'ebay_conversation_id' IS NOT NULL)
       AND lm.direction = 'inbound' AND lm.kind = 'message' AND lm.sent_at >= ${since} AND lm.sent_at <= ${quiet}
       AND NOT EXISTS (SELECT 1 FROM auto_replies a WHERE a.message_id = lm.id)
       AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.case_id = c.id AND d.status IN ('sending','pending_approval','approved'))

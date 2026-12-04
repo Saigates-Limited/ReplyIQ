@@ -82,6 +82,7 @@ export type SecurityEvent =
   | 'login' | 'login_failed' | 'login_locked' | 'mfa_failed' | 'mfa_enabled' | 'mfa_reset' | 'logout'
   | 'password_changed' | 'password_reset_by_manager' | 'user_created' | 'user_deactivated' | 'user_reactivated' | 'role_changed'
   | 'setting_changed' | 'buyer_address_lookup' | 'invoice_opened' | 'invoice_deleted' | 'pii_purge'
+  | 'ebay_connected' | 'ebay_disconnected' | 'ebay_account_deletion'
 
 export async function logSecurity(sql: Sql, e: { event: SecurityEvent; user_id?: number | null; email?: string | null; ip?: string | null; detail?: Record<string, unknown> }) {
   try {
@@ -130,7 +131,8 @@ export async function purgeBuyerData(sql: Sql, patterns: (t: string) => string, 
   const cutoff = new Date(now.getTime() - PII_RETENTION_DAYS * 86400_000)
   const capCutoff = new Date(now.getTime() - PII_MAX_DAYS_AFTER_SHIPPING * 86400_000)
   const due = await sql`
-    SELECT c.id, c.internal_notes, c.customer_first_name, c.customer_last_name, c.customer_email, c.customer_phone, c.customer_address
+    SELECT c.id, c.internal_notes, c.customer_first_name, c.customer_last_name, c.customer_email, c.customer_phone, c.customer_address,
+           to_jsonb(c)->>'ebay_buyer' AS ebay_buyer
     FROM cases c
     LEFT JOIN amazon_orders o ON o.order_id = c.order_id
     WHERE c.pii_purged_at IS NULL
@@ -150,7 +152,8 @@ export async function purgeBuyerData(sql: Sql, patterns: (t: string) => string, 
     ORDER BY c.id LIMIT ${opts.limit ?? 200}`
   const ids: number[] = []
   for (const c of due as any[]) {
-    const k = { first: c.customer_first_name, last: c.customer_last_name, email: c.customer_email, phone: c.customer_phone, address: c.customer_address }
+    // eBay cases have no email; the buyer's eBay username is scrubbed in its place (migration 0036).
+    const k = { first: c.customer_first_name, last: c.customer_last_name, email: c.customer_email ?? c.ebay_buyer, phone: c.customer_phone, address: c.customer_address }
     const s = (t: string | null) => scrubText(t, k, patterns)
     await sql.begin(async (tx: any) => {
       for (const m of await tx`SELECT id, body FROM messages WHERE case_id = ${c.id}`)
@@ -170,6 +173,7 @@ export async function purgeBuyerData(sql: Sql, patterns: (t: string) => string, 
       await tx`UPDATE cases SET customer_first_name = 'Customer', customer_last_name = NULL, customer_email = NULL,
                  customer_phone = NULL, customer_address = NULL, customer_reply_to = NULL, internal_notes = ${s(c.internal_notes)},
                  pii_purged_at = ${now} WHERE id = ${c.id}`
+      if (c.ebay_buyer) await tx`UPDATE cases SET ebay_buyer = NULL WHERE id = ${c.id}`
     })
     ids.push(c.id)
   }

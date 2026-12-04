@@ -102,6 +102,7 @@ export const page = (user: User) => `${HEAD('ReplyIQ · Saigates Ltd')}
   <script src="/static/carrier.js"></script>
   <script src="/static/returns.js"></script>
   <script src="/static/shopify.js"></script>
+  <script src="/static/ebay.js"></script>
   <script src="/static/invoice-parser.js"></script>
   <script src="/static/invoice-pdf.js"></script>
   <script src="/static/invoices.js"></script>

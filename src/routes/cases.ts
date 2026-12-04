@@ -37,8 +37,8 @@ async function hasMailboxCol(sql: ReturnType<typeof getDb>) {
 // Mailbox label/email per case (migration 0013). Without the column, both are NULL.
 const MAILBOX_EXPR = `cases.mailbox_id, (SELECT g.label FROM gmail_connection g WHERE g.id = cases.mailbox_id) AS mailbox_label, (SELECT g.email_address FROM gmail_connection g WHERE g.id = cases.mailbox_id) AS mailbox_email,`
 const MAILBOX_NULL = `NULL::int AS mailbox_id, NULL::text AS mailbox_label, NULL::text AS mailbox_email,`
-const SHOPIFY_EXPR = `cases.channel, cases.shopify_order_gid, cases.shopify_order, cases.shopify_synced_at,`
-const SHOPIFY_NULL = `'amazon'::text AS channel, NULL::text AS shopify_order_gid, NULL::jsonb AS shopify_order, NULL::timestamptz AS shopify_synced_at,`
+const SHOPIFY_EXPR = `cases.channel, cases.shopify_order_gid, cases.shopify_order, cases.shopify_synced_at, to_jsonb(cases)->>'ebay_conversation_id' AS ebay_conversation_id, to_jsonb(cases)->>'ebay_buyer' AS ebay_buyer,`
+const SHOPIFY_NULL = `'amazon'::text AS channel, NULL::text AS shopify_order_gid, NULL::jsonb AS shopify_order, NULL::timestamptz AS shopify_synced_at, NULL::text AS ebay_conversation_id, NULL::text AS ebay_buyer,`
 const mailboxExpr = (has: boolean, expr: string) => expr.replace(/__MAILBOX__/g, has ? MAILBOX_EXPR : MAILBOX_NULL).replace(/__SHOPIFY__/g, shopifyColsKnown ? SHOPIFY_EXPR : SHOPIFY_NULL)
 let spapiColsKnown: boolean | null = null
 async function hasSpapiCols(sql: ReturnType<typeof getDb>) {
