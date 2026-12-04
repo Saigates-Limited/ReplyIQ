@@ -73,7 +73,7 @@ window.RiqEbay = function (h) {
     el.innerHTML = `<h2 class="font-semibold mb-3"><i class="fab fa-ebay mr-2 text-blue-600"></i>eBay</h2>
       <div class="text-sm">
         ${row('App keys', s.configured ? '<span class="text-emerald-700"><i class="fas fa-circle-check mr-1"></i>Set</span>' : '<span class="text-amber-700"><i class="fas fa-circle-exclamation mr-1"></i>Not set</span>')}
-        ${row('Database', s.migration_applied ? '<span class="text-emerald-700">0035 applied</span>' : '<span class="text-amber-700">Run db/migrations/0035_ebay.sql</span>')}
+        ${row('Database', s.migration_applied ? '<span class="text-emerald-700">0036 applied</span>' : '<span class="text-amber-700">Run db/migrations/0036_ebay.sql</span>')}
         ${row('Seller account', cn ? `<span class="text-emerald-700"><i class="fas fa-circle-check mr-1"></i>${esc(cn.username)}</span>` : '<span class="text-amber-700">Not connected</span>')}
         ${cn ? row('Access valid until', `<span class="${expSoon ? 'text-red-700 font-semibold' : ''}">${fmtDate(cn.refresh_expires_at)}${expSoon ? ' — reconnect soon' : ''}</span>`) : ''}
         ${cn ? row('Last sync', cn.last_sync_at ? `${fmtDateTime(cn.last_sync_at)} ${cn.last_sync_status === 'error' ? `<span class="text-red-700">· ${esc(cn.last_sync_error || 'error')}</span>` : cn.last_sync_error ? `<span class="text-amber-700">· ${esc(cn.last_sync_error)}</span>` : '<span class="text-emerald-700">· ok</span>'}` : 'not yet (every 15 minutes)') : ''}
@@ -87,7 +87,7 @@ window.RiqEbay = function (h) {
         <li>developer.ebay.com → Application Keys → <strong>Production</strong> keyset: copy the App ID (Client ID) and Cert ID (Client Secret).</li>
         <li>Same keyset → User Tokens → <em>Get a Token from eBay via Your Application</em> → add an eBay Redirect URL (RuName). Set its <strong>auth accepted URL</strong> to <code>${esc(s.callback_url)}</code>, the declined URL to <code>${esc(s.callback_url.replace(/\/auth\/ebay\/callback$/, '/settings'))}</code> and the privacy policy URL to <code>${esc(s.callback_url.replace(/\/auth\/ebay\/callback$/, '/privacy'))}</code>. Copy the RuName (looks like <code>Saigates_Limit-Saigates-ReplyI-abcde</code>).</li>
         <li>Add Worker secrets <code>EBAY_CLIENT_ID</code>, <code>EBAY_CLIENT_SECRET</code> and <code>EBAY_RUNAME</code> (Cloudflare → Workers → replyiq → Settings → Variables &amp; Secrets, type Secret). Do not paste them anywhere else.</li>
-        <li>Run <code>db/migrations/0035_ebay.sql</code>, reload this page, press <strong>Connect eBay</strong> and sign in as the Saigates seller account.</li>
+        <li>Run <code>db/migrations/0036_ebay.sql</code>, reload this page, press <strong>Connect eBay</strong> and sign in as the Saigates seller account.</li>
         <li>Scopes requested: ${s.scopes.map((x) => `<code>${esc(x.split('/').pop())}</code>`).join(', ')}. If eBay says a scope is not allowed, the keyset needs the Message API enabled (eBay Developers → Application Growth Check).</li></ol></details>`}` : ''}`
     const out = el.querySelector('#eb-result')
     el.querySelector('#eb-connect')?.addEventListener('click', async () => { try { const { data } = await axios.post('/api/ebay/connect'); location.href = data.url } catch (e) { err(e) } })

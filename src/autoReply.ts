@@ -25,7 +25,7 @@ import { loadHolidays, closedSpellStart, longDate, londonDate, nextWorkingDay, c
 export const CHANNELS = ['amazon', 'shopify', 'refurbed', 'ebay'] as const
 export type Channel = (typeof CHANNELS)[number]
 // Channels whose customer messages reach ReplyIQ today. The others can be switched on once their integration is built.
-// Shopify = Saisales.co.uk customer mail (migration 0029); eBay = eBay buyer messages (migration 0035). Both stay off until a
+// Shopify = Saisales.co.uk customer mail (migration 0029); eBay = eBay buyer messages (migration 0036). Both stay off until a
 // manager ticks them under Closed-day replies.
 export const CONNECTED_CHANNELS: Channel[] = ['amazon', 'shopify', 'ebay']
 

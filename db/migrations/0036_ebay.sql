@@ -1,4 +1,4 @@
--- 0035 eBay buyer messages (4 Dec 2026).
+-- 0036 eBay buyer messages (4 Dec 2026).
 --   • cases.channel gains 'ebay'. One case per eBay conversation (cases.ebay_conversation_id, unique).
 --   • cases.ebay_buyer: the buyer's eBay username (personal data: cleared by the daily clean-up like names and emails).
 --   • cases.ebay_item_id: the listing the conversation is about. cases.ebay_order: a NON-PII summary of the matched order

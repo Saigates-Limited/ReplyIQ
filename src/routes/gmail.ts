@@ -362,7 +362,7 @@ sendApi.post('/drafts/:id/send', async (c) => {
     const [kase] = await sql<CaseRow[]>`SELECT * FROM cases WHERE id = ${d.case_id}`
     // A manager's New ticket has no thread until its first send; everything else must have come from Gmail.
     const newThread = !kase.gmail_thread_id && (kase as any).source === 'manual' && !!kase.customer_reply_to
-    // eBay cases (migration 0035) are answered inside the buyer's eBay conversation, not by email.
+    // eBay cases (migration 0036) are answered inside the buyer's eBay conversation, not by email.
     const ebayConv: string | null = (kase as any).channel === 'ebay' ? (kase as any).ebay_conversation_id ?? null : null
     if ((kase as any).channel === 'ebay' && !ebayConv) return c.json({ error: 'This eBay case has no eBay conversation to reply in. Reply on eBay, then use "Mark as sent".' }, 400)
     if (!ebayConv && ((!kase.gmail_thread_id && !newThread) || !kase.customer_reply_to)) return c.json({ error: 'This case did not come from Gmail, so it cannot be sent from here. Use "Mark as sent" after sending in Amazon.' }, 400)

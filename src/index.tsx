@@ -135,7 +135,7 @@ app.route('/api/templates', templatesApi) // ready-to-use reply templates
 app.route('/api/invoices', invoicesApi) // invoice generator (migration 0023)
 app.route('/api/openai-spend', spendApi) // OpenAI cost per month (manager)
 app.route('/api/auto-reply', autoReplyApi) // replies while closed (weekends, UK bank holidays)
-app.route('/api/ebay', ebayApi) // eBay buyer messages: connection, the order on a case (migration 0035)
+app.route('/api/ebay', ebayApi) // eBay buyer messages: connection, the order on a case (migration 0036)
 app.route('/api/shopify', shopifyApi) // Saisales.co.uk: order on a case, refunds, returns, labels (migration 0029)
 app.route('/api/carrier', carrierApi) // carrier desk: Royal Mail / DPD / FedEx / Evri investigations and claims
 
@@ -172,7 +172,7 @@ app.get('/api/settings/migrations', async (c) => {
       ['0029_shopify', 'table', 'shopify_actions'],
       ['0030_carrier_kpis', 'column', 'carrier_cases', 'order_id_requested_at'],
       ['0031_return_labels', 'table', 'return_labels'],
-      ['0035_ebay', 'table', 'ebay_connection'],
+      ['0036_ebay', 'table', 'ebay_connection'],
     ]
     const tables = new Set((await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`).map((r: any) => r.table_name))
     const cols = new Set((await sql`SELECT table_name || '.' || column_name AS k FROM information_schema.columns WHERE table_schema = 'public'`).map((r: any) => r.k))

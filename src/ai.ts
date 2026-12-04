@@ -38,7 +38,7 @@ export type CaseRow = {
   // Saisales.co.uk (Shopify) — migration 0029. shopify_order is the NON-PII summary from shopify.ts → orderFacts().
   channel?: 'amazon' | 'shopify' | 'ebay' | string | null
   shopify_order?: Record<string, unknown> | null
-  // eBay — migration 0035. ebay_order is the NON-PII summary from ebay.ts → ebayOrderFacts(); ebay_buyer (username) is PII.
+  // eBay — migration 0036. ebay_order is the NON-PII summary from ebay.ts → ebayOrderFacts(); ebay_buyer (username) is PII.
   ebay_order?: Record<string, unknown> | null
   ebay_buyer?: string | null
   // Royal Mail return label PDF already attached to the next reply (draftFiles.pendingReturnLabel); set by the caller.

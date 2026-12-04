@@ -152,7 +152,7 @@ export async function purgeBuyerData(sql: Sql, patterns: (t: string) => string, 
     ORDER BY c.id LIMIT ${opts.limit ?? 200}`
   const ids: number[] = []
   for (const c of due as any[]) {
-    // eBay cases have no email; the buyer's eBay username is scrubbed in its place (migration 0035).
+    // eBay cases have no email; the buyer's eBay username is scrubbed in its place (migration 0036).
     const k = { first: c.customer_first_name, last: c.customer_last_name, email: c.customer_email ?? c.ebay_buyer, phone: c.customer_phone, address: c.customer_address }
     const s = (t: string | null) => scrubText(t, k, patterns)
     await sql.begin(async (tx: any) => {

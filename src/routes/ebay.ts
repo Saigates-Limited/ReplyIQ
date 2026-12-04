@@ -15,7 +15,7 @@ export const ebayApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
 
 const fail = (c: any, e: any) => {
   const status = e instanceof EbayError ? e.status : /relation "ebay_connection"|column "ebay_/.test(String(e?.message)) ? 503 : 500
-  return c.json({ error: status === 503 && !(e instanceof EbayError) ? 'Run db/migrations/0035_ebay.sql first' : String(e?.message ?? e) }, status)
+  return c.json({ error: status === 503 && !(e instanceof EbayError) ? 'Run db/migrations/0036_ebay.sql first' : String(e?.message ?? e) }, status)
 }
 async function migrated(sql: Sql) {
   const [r] = await sql`SELECT 1 FROM information_schema.tables WHERE table_name = 'ebay_connection'`
@@ -42,7 +42,7 @@ ebayApi.get('/status', async (c) => {
 ebayApi.post('/connect', requireManager, async (c) => {
   const sql = getDb(c.env)
   try {
-    if (!(await migrated(sql))) return c.json({ error: 'Run db/migrations/0035_ebay.sql first' }, 503)
+    if (!(await migrated(sql))) return c.json({ error: 'Run db/migrations/0036_ebay.sql first' }, 503)
     const state = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, '0')).join('')
     await sql`DELETE FROM oauth_states WHERE created_at < now() - INTERVAL '15 minutes'`
     await sql`INSERT INTO oauth_states (state, user_id, label) VALUES (${state}, ${c.get('user').id}, 'ebay')`

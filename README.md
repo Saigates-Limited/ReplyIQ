@@ -575,7 +575,7 @@ Phones are Hazmat returns on Amazon UK, so Amazon gives no label: each return wa
 - **Return statuses** (migration 0034): Label needed (`label_needed`, Amazon "Pending label") → Awaiting return (`expected`) → Received → Inspected → Refund/outcome due (`outcome_agreed`) → Closed. Returns created from an Amazon notice with no tracking start at Label needed; recording a return tracking number (label matched, or typed on the return) moves them to Awaiting return. A phone can be marked Received from either of the first two. Backfill set 14 days of untracked notice returns to Label needed.
 
 ## eBay buyer messages in ReplyIQ (built 2026-12-04, to-do item 9)
-**Migration:** `db/migrations/0035_ebay.sql` (additive, safe to re-run). Nothing runs until it is applied, the secrets are set and a manager has connected the seller account.
+**Migration:** `db/migrations/0036_ebay.sql` (additive, safe to re-run). Nothing runs until it is applied, the secrets are set and a manager has connected the seller account.
 
 **What it does**
 - **eBay cases.** Every 15 minutes (and Settings → eBay → **Sync now**) ReplyIQ reads buyer conversations from the eBay **Message API** (`conversation_type=FROM_MEMBERS`) with activity since the last run (first run: 14 days back). One case per eBay conversation, `cases.channel = 'ebay'` (blue **EBAY** chip in the inbox, **eBay** chip on the case). Each eBay message is imported once (`messages.ebay_message_id`); messages from our own account are outbound. HTML in message bodies is reduced to text; buyer photos show as "[image on eBay: …]". A resolved case reopens when the buyer writes again; tone and the battery/heat flag work as for the other channels. The inbox shows them like any customer message.
@@ -591,7 +591,7 @@ Phones are Hazmat returns on Amazon UK, so Amazon gives no label: each return wa
 1. developer.ebay.com → Application Keys → **Production** keyset: App ID (Client ID) and Cert ID (Client Secret).
 2. Same keyset → User Tokens → *Get a Token from eBay via Your Application* → add an eBay Redirect URL (**RuName**): auth accepted URL `https://replyiq.saigateslimited.workers.dev/auth/ebay/callback`, auth declined URL `…/settings`, privacy policy URL `…/privacy`. Note the RuName value.
 3. Worker secrets: `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`, `EBAY_RUNAME` (optional `EBAY_SCOPES` to override the scopes).
-4. Run `db/migrations/0035_ebay.sql` in Supabase.
+4. Run `db/migrations/0036_ebay.sql` in Supabase.
 5. Settings → eBay → **Connect eBay** (manager) → sign in as the Saigates seller account → back on Settings it shows the account name. Then **Test connection** and **Sync now**.
 Scopes: `api_scope`, `commerce.message`, `sell.fulfillment.readonly`, `commerce.identity.readonly`. If eBay refuses a scope on the consent page, the keyset needs that API enabled (eBay Developers → Application Growth Check). The refresh token lasts 18 months; Settings shows the date and turns red 30 days before it, then press **Reconnect**.
 
