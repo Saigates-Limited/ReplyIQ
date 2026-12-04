@@ -14,6 +14,7 @@ export type Bindings = {
   EBAY_CLIENT_ID?: string        // eBay Developers Program app: App ID (production keyset)
   EBAY_CLIENT_SECRET?: string    // Cert ID
   EBAY_RUNAME?: string           // RuName whose "auth accepted URL" is <site>/auth/ebay/callback
+  EBAY_VERIFICATION_TOKEN?: string // Marketplace Account Deletion endpoint verification token (same value as in the eBay portal)
   EBAY_SCOPES?: string           // optional override of the OAuth scopes (space-separated)
   ASSETS: Fetcher            // Workers static assets binding (public/)
 }

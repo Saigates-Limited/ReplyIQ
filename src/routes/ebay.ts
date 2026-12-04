@@ -10,6 +10,7 @@ import {
 } from '../ebay'
 import { runEbaySync } from '../ebaySync'
 import { logSecurity } from '../security'
+import { EBAY_DELETION_PATH, endpointUrl, challengeResponse, handleDeletionNotification } from '../ebayDeletion'
 
 export const ebayApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
 
@@ -165,4 +166,23 @@ ebayCallback.get('/auth/ebay/callback', async (c) => {
   } finally {
     await sql.end()
   }
+})
+
+// ───────── Marketplace Account Deletion (public; eBay requires it for production keys) ─────────
+ebayCallback.get(EBAY_DELETION_PATH, async (c) => {
+  const code = c.req.query('challenge_code')
+  const token = c.env.EBAY_VERIFICATION_TOKEN
+  if (!code) return c.json({ error: 'challenge_code missing' }, 400)
+  if (!token) return c.json({ error: 'EBAY_VERIFICATION_TOKEN is not set' }, 503)
+  return c.json({ challengeResponse: await challengeResponse(code, token, endpointUrl(c.req.url)) })
+})
+ebayCallback.post(EBAY_DELETION_PATH, async (c) => {
+  const body = await c.req.text()
+  const sig = c.req.header('x-ebay-signature') ?? null
+  const work = (async () => {
+    const sql = getDb(c.env)
+    try { await handleDeletionNotification(c.env, sql, body, sig) } catch (e) { console.error('ebay deletion failed', e) } finally { await sql.end() }
+  })()
+  try { c.executionCtx.waitUntil(work) } catch { await work }
+  return c.body(null, 204)
 })

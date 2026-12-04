@@ -12,6 +12,7 @@ const { runEbaySync } = await import('../src/ebaySync')
 const { sendEbayMessage, forgetEbayToken } = await import('../src/ebay')
 const { encryptToken } = await import('../src/gmail')
 const { purgeBuyerData } = await import('../src/security')
+const { forgetEbayUser } = await import('../src/ebayDeletion')
 
 const sql = postgres(process.env.DATABASE_URL!, { prepare: false, fetch_types: false, onnotice: () => {} })
 let fails = 0
@@ -68,6 +69,16 @@ eq('sent into conversation', sent[0]?.conversationId, conv)
 await sql`INSERT INTO messages (case_id, direction, sender, body, ebay_message_id, sent_at) VALUES (${k.id}, 'outbound', 'Saigates (eBay) (Test)', 'x', ${s.messageId}, now())`
 messages = [...messages, { messageId: s.messageId, messageBody: 'Dear Sam…', createdDate: new Date().toISOString(), senderUsername: 'saigates', recipientUsername: 'sam_buyer99' }]
 eq('our reply not imported twice', (await runEbaySync(env, sql))!.messagesNew, 0)
+
+// eBay account deletion: a second buyer's case loses the username everywhere
+const [k2] = await sql`INSERT INTO cases (case_ref, subject, status, channel, customer_first_name, source, last_customer_message_at, ebay_conversation_id, ebay_buyer)
+  VALUES (${'RIQ-E' + Math.floor(Math.random() * 1e6)}, 'Q', 'open', 'ebay', 'Tom', 'ebay', now(), ${conv + 'b'}, 'tom_seller_x') RETURNING id`
+await sql`INSERT INTO messages (case_id, direction, sender, body, sent_at) VALUES (${k2.id}, 'inbound', 'Customer (eBay)', 'Hi, tom_seller_x here. Thanks, Tom', now())`
+eq('deletion: cases cleared', await forgetEbayUser(sql, 'TOM_SELLER_X'), 1)
+eq('deletion: case blanked', (await sql`SELECT ebay_buyer, customer_first_name FROM cases WHERE id = ${k2.id}`)[0], { ebay_buyer: null, customer_first_name: 'Customer' })
+eq('deletion: text scrubbed', (await sql`SELECT body FROM messages WHERE case_id = ${k2.id}`)[0].body.includes('tom_seller_x'), false)
+eq('deletion: unknown user', await forgetEbayUser(sql, 'nobody_here'), 0)
+await sql`UPDATE cases SET archived_at = now() WHERE id = ${k2.id}`
 
 // Daily clean-up after 90 days: the username goes, and is scrubbed from the text
 await sql`UPDATE cases SET created_at = now() - interval '200 days', last_customer_message_at = now() - interval '200 days' WHERE id = ${k.id}`

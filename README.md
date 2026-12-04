@@ -589,8 +589,9 @@ Phones are Hazmat returns on Amazon UK, so Amazon gives no label: each return wa
 
 **Setup (once)**
 1. developer.ebay.com → Application Keys → **Production** keyset: App ID (Client ID) and Cert ID (Client Secret).
+1a. **Marketplace Account Deletion** (eBay keeps a production keyset disabled until this is set): Worker secret `EBAY_VERIFICATION_TOKEN` (32–80 characters, letters/digits/`_`/`-`), then Alerts & Notifications → endpoint `https://replyiq.saigateslimited.workers.dev/ebay/account-deletion` + the same token → Save (eBay sends a challenge; `GET /ebay/account-deletion` answers SHA-256(challenge + token + endpoint)). Notifications (`POST`, signature checked against eBay's public key) remove that user's eBay username and name from their cases and scrub it from stored text (`src/ebayDeletion.ts`); logged as `ebay_account_deletion`.
 2. Same keyset → User Tokens → *Get a Token from eBay via Your Application* → add an eBay Redirect URL (**RuName**): auth accepted URL `https://replyiq.saigateslimited.workers.dev/auth/ebay/callback`, auth declined URL `…/settings`, privacy policy URL `…/privacy`. Note the RuName value.
-3. Worker secrets: `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`, `EBAY_RUNAME` (optional `EBAY_SCOPES` to override the scopes).
+3. Worker secrets: `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`, `EBAY_RUNAME`, `EBAY_VERIFICATION_TOKEN` (optional `EBAY_SCOPES` to override the scopes).
 4. Run `db/migrations/0036_ebay.sql` in Supabase.
 5. Settings → eBay → **Connect eBay** (manager) → sign in as the Saigates seller account → back on Settings it shows the account name. Then **Test connection** and **Sync now**.
 Scopes: `api_scope`, `commerce.message`, `sell.fulfillment.readonly`, `commerce.identity.readonly`. If eBay refuses a scope on the consent page, the keyset needs that API enabled (eBay Developers → Application Growth Check). The refresh token lasts 18 months; Settings shows the date and turns red 30 days before it, then press **Reconnect**.

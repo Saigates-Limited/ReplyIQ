@@ -119,3 +119,25 @@ test('consent URL carries the RuName, scopes and state', () => {
   assert.match(u.searchParams.get('scope')!, /commerce\.message/)
   assert.throws(() => eb.ebayConsentUrl({} as any, 's'), /not set up/)
 })
+
+test('account deletion: challenge response is SHA-256(code + token + endpoint) as hex', async () => {
+  const del = await import('../src/ebayDeletion')
+  const { createHash } = await import('node:crypto')
+  const endpoint = del.endpointUrl('https://replyiq.saigateslimited.workers.dev/ebay/account-deletion?challenge_code=abc')
+  assert.equal(endpoint, 'https://replyiq.saigateslimited.workers.dev/ebay/account-deletion')
+  const want = createHash('sha256').update('abc').update('tok_0123456789abcdef0123456789abcdef').update(endpoint).digest('hex')
+  assert.equal(await del.challengeResponse('abc', 'tok_0123456789abcdef0123456789abcdef', endpoint), want)
+})
+
+test('account deletion: ECDSA signature (DER, as eBay sends it) verifies; a changed body does not', async () => {
+  const del = await import('../src/ebayDeletion')
+  const { generateKeyPairSync, sign } = await import('node:crypto')
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  const body = JSON.stringify({ metadata: { topic: 'MARKETPLACE_ACCOUNT_DELETION' }, notification: { data: { username: 'sam_buyer99' } } })
+  for (const [alg, digest] of [['sha1', 'SHA1'], ['sha256', 'SHA256']]) {
+    const sig = sign(alg, Buffer.from(body), privateKey).toString('base64') // DER
+    assert.equal(await del.verifyWithKey(pem, digest, sig, body), true, digest)
+    assert.equal(await del.verifyWithKey(pem, digest, sig, body.replace('sam', 'tom')), false, digest + ' tampered')
+  }
+})
