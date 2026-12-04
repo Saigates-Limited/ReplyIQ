@@ -13,6 +13,8 @@ import { promptApi } from './routes/prompt'
 import { templatesApi } from './routes/templates'
 import { carrierApi } from './routes/carrier'
 import { shopifyApi } from './routes/shopify'
+import { ebayApi, ebayCallback } from './routes/ebay'
+import { runEbaySync } from './ebaySync'
 import { invoicesApi } from './routes/invoices'
 import { returnsApi } from './routes/returns'
 import { refundsApi } from './routes/refunds'
@@ -109,6 +111,8 @@ app.get('/label/:token', publicLabel)
 
 // Gmail OAuth callback (public URL; validated via one-time state tied to a logged-in manager)
 app.route('/', gmailCallback)
+// eBay OAuth callback (the RuName's auth accepted URL; one-time state tied to a logged-in manager)
+app.route('/', ebayCallback)
 
 // ── Everything below requires a staff session ───────────────────
 app.use('*', requireAuth)
@@ -131,6 +135,7 @@ app.route('/api/templates', templatesApi) // ready-to-use reply templates
 app.route('/api/invoices', invoicesApi) // invoice generator (migration 0023)
 app.route('/api/openai-spend', spendApi) // OpenAI cost per month (manager)
 app.route('/api/auto-reply', autoReplyApi) // replies while closed (weekends, UK bank holidays)
+app.route('/api/ebay', ebayApi) // eBay buyer messages: connection, the order on a case (migration 0035)
 app.route('/api/shopify', shopifyApi) // Saisales.co.uk: order on a case, refunds, returns, labels (migration 0029)
 app.route('/api/carrier', carrierApi) // carrier desk: Royal Mail / DPD / FedEx / Evri investigations and claims
 
@@ -167,6 +172,7 @@ app.get('/api/settings/migrations', async (c) => {
       ['0029_shopify', 'table', 'shopify_actions'],
       ['0030_carrier_kpis', 'column', 'carrier_cases', 'order_id_requested_at'],
       ['0031_return_labels', 'table', 'return_labels'],
+      ['0035_ebay', 'table', 'ebay_connection'],
     ]
     const tables = new Set((await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`).map((r: any) => r.table_name))
     const cols = new Set((await sql`SELECT table_name || '.' || column_name AS k FROM information_schema.columns WHERE table_schema = 'public'`).map((r: any) => r.k))
@@ -213,6 +219,13 @@ export default {
       (async () => {
         const sql = getDb(env)
         try {
+          // eBay buyer messages → cases (read-only; nothing is sent). Runs whether or not Gmail is connected.
+          try {
+            const er = await runEbaySync(env, sql)
+            if (er) console.log('ebay sync', JSON.stringify({ ...er, skipped: er.skipped.slice(0, 5) }))
+          } catch (e) {
+            if (!/relation "ebay_connection"/.test(String((e as Error)?.message))) console.error('ebay sync failed', e)
+          }
           const conn = await sql`SELECT 1 FROM gmail_connection LIMIT 1`
           if (!conn.length) return
           try {

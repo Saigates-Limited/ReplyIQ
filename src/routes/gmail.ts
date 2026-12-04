@@ -17,6 +17,7 @@ import { AMAZON_ATTACHMENT_RULES, checkAttachments, parseOutgoingAttachments } f
 import { filesForSend, hasDraftFiles, saysFileAttached } from '../draftFiles'
 import { findAlreadySent, customerWroteSince } from '../sendGuards'
 import { getSaisalesSettings } from '../saisales'
+import { sendEbayMessage } from '../ebay'
 
 // Protected (mounted behind requireAuth)
 export const gmailApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
@@ -361,7 +362,10 @@ sendApi.post('/drafts/:id/send', async (c) => {
     const [kase] = await sql<CaseRow[]>`SELECT * FROM cases WHERE id = ${d.case_id}`
     // A manager's New ticket has no thread until its first send; everything else must have come from Gmail.
     const newThread = !kase.gmail_thread_id && (kase as any).source === 'manual' && !!kase.customer_reply_to
-    if ((!kase.gmail_thread_id && !newThread) || !kase.customer_reply_to) return c.json({ error: 'This case did not come from Gmail, so it cannot be sent from here. Use "Mark as sent" after sending in Amazon.' }, 400)
+    // eBay cases (migration 0035) are answered inside the buyer's eBay conversation, not by email.
+    const ebayConv: string | null = (kase as any).channel === 'ebay' ? (kase as any).ebay_conversation_id ?? null : null
+    if ((kase as any).channel === 'ebay' && !ebayConv) return c.json({ error: 'This eBay case has no eBay conversation to reply in. Reply on eBay, then use "Mark as sent".' }, 400)
+    if (!ebayConv && ((!kase.gmail_thread_id && !newThread) || !kase.customer_reply_to)) return c.json({ error: 'This case did not come from Gmail, so it cannot be sent from here. Use "Mark as sent" after sending in Amazon.' }, 400)
     // Already sent: the same text went out before (from ReplyIQ or pasted into Seller Central). Real resends are confirmed by staff.
     if (!body.resend_confirmed) {
       const prev = await findAlreadySent(sql, kase.id, d.draft_text)
@@ -382,6 +386,8 @@ sendApi.post('/drafts/:id/send', async (c) => {
     // The reply tells the customer a file is attached: refuse to send it without one (RIQ-1343 went out without its invoice).
     if (!allFiles.list.length && saysFileAttached(d.draft_text))
       return c.json({ error: 'The reply says a file is attached, but nothing is attached. Attach the file (Attach file, or Attach to the reply from the invoice screen), or remove that sentence, then send again.' }, 422)
+    if (ebayConv && allFiles.list.length)
+      return c.json({ error: 'Files cannot be sent with eBay replies from ReplyIQ yet. Remove the file and send the text, then add the file on eBay (Messages) if it is needed.' }, 422)
     const fails = applyCleared(serverChecks(d.draft_text, kase), d.server_findings, d.draft_text).filter((f) => f.severity === 'fail')
     if (fails.length) return c.json({ error: 'Draft fails checks: ' + fails.map((f) => f.detail).join('; ') }, 422)
 
@@ -393,6 +399,26 @@ sendApi.post('/drafts/:id/send', async (c) => {
     const fromStatus = d.status as 'draft' | 'approved'
     const claimed = await sql`UPDATE drafts SET status = 'sending', updated_at = now() WHERE id = ${id} AND status = ${fromStatus} AND draft_text = ${d.draft_text} RETURNING id`
     if (!claimed.length) return c.json({ error: 'Draft is already being sent' }, 409)
+
+    if (ebayConv) {
+      try {
+        const sent = await sendEbayMessage(c.env, sql, ebayConv, d.draft_text)
+        let after: Awaited<ReturnType<typeof statusAfterSend>> | null = null
+        await sql.begin(async (tx) => {
+          await tx`UPDATE drafts SET status = 'sent', sent_via = 'ebay', sent_ebay_message_id = ${sent.messageId}, sent_recorded_by = ${user.id}, sent_recorded_at = now(), updated_at = now() WHERE id = ${id}`
+          if (routine) await tx`UPDATE drafts SET sent_without_manager_approval = TRUE, routine_check = ${tx.json(routine as any)} WHERE id = ${id}`
+          await tx`INSERT INTO messages (case_id, direction, sender, body, ebay_message_id, sent_at)
+                   VALUES (${kase.id}, 'outbound', ${'Saigates (eBay) (' + user.name + ')'}, ${d.draft_text}, ${sent.messageId}, now())`
+          if (await hasDraftFiles(tx as any)) await tx`DELETE FROM draft_files WHERE draft_id = ${id}`
+          after = await statusAfterSend(tx as any, kase.id, !!body.resolve, id)
+        })
+        await sql`UPDATE carrier_cases SET customer_update_due = FALSE WHERE case_id = ${kase.id} AND customer_update_due`.catch(() => {})
+        return c.json({ ok: true, ebay_message_id: sent.messageId, files_sent: [], case_status: (after as any)?.status, resolve_blocked: (after as any)?.blocked ?? [] })
+      } catch (e: any) {
+        await sql`UPDATE drafts SET status = ${fromStatus}, updated_at = now() WHERE id = ${id} AND status = 'sending'`
+        return c.json({ error: `Send to eBay failed: ${e.message}` }, 502)
+      }
+    }
 
     try {
       // Amazon reply lock: buyer replies are ONLY sent from the Seller Central-registered address, never from a staff mailbox

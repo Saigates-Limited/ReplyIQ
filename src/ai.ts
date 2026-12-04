@@ -2,6 +2,7 @@
 // and runs deterministic guardrail checks on the result.
 import instructions from '../reply_instructions.md?raw'
 import saisalesInstructions from '../saisales_instructions.md?raw'
+import ebayInstructions from '../ebay_instructions.md?raw'
 import { kbPromptBlock, type KbRule } from './kb'
 import { customPromptBlock } from './systemPrompt'
 import type { Bindings } from './db'
@@ -35,13 +36,19 @@ export type CaseRow = {
   internal_notes?: string | null // NEVER included in the payload
   delivery_date_source?: string | null // staff | amazon_actual | amazon_estimated | shopify_delivered
   // Saisales.co.uk (Shopify) — migration 0029. shopify_order is the NON-PII summary from shopify.ts → orderFacts().
-  channel?: 'amazon' | 'shopify' | string | null
+  channel?: 'amazon' | 'shopify' | 'ebay' | string | null
   shopify_order?: Record<string, unknown> | null
+  // eBay — migration 0035. ebay_order is the NON-PII summary from ebay.ts → ebayOrderFacts(); ebay_buyer (username) is PII.
+  ebay_order?: Record<string, unknown> | null
+  ebay_buyer?: string | null
   // Royal Mail return label PDF already attached to the next reply (draftFiles.pendingReturnLabel); set by the caller.
   return_label_attached?: string | null
 }
 
 export const isSaisales = (k: Pick<CaseRow, 'channel'> | null | undefined) => k?.channel === 'shopify'
+export const isEbay = (k: Pick<CaseRow, 'channel'> | null | undefined) => k?.channel === 'ebay'
+export type PromptChannel = 'amazon' | 'shopify' | 'ebay'
+export const promptChannel = (k: Pick<CaseRow, 'channel'> | null | undefined): PromptChannel => (isSaisales(k) ? 'shopify' : isEbay(k) ? 'ebay' : 'amazon')
 export type MessageRow = {
   direction: 'inbound' | 'outbound'
   body: string
@@ -122,7 +129,7 @@ export function redactPii(text: string, kase: CaseRow): string {
     return `\u0000ORDER${orders.length - 1}\u0000`
   })
   // Known values for this customer
-  const known = [kase.customer_last_name, kase.customer_email, kase.customer_phone, kase.customer_address].filter(
+  const known = [kase.customer_last_name, kase.customer_email, kase.customer_phone, kase.customer_address, kase.ebay_buyer].filter(
     (v): v is string => !!v && v.trim().length > 1
   )
   for (const v of known) out = out.replace(new RegExp(escapeRe(v), 'gi'), '[redacted]')
@@ -173,7 +180,7 @@ export function buildPayload(kase: CaseRow, messages: MessageRow[], opts: { even
     carrier: kase.carrier ?? 'unknown',
     chargeback_open: yn(kase.chargeback_open ?? null),
     battery_flag: yn(kase.battery_flag ?? null),
-    sales_channel: isSaisales(kase) ? 'Saisales.co.uk (our own website)' : 'Amazon UK',
+    sales_channel: isSaisales(kase) ? 'Saisales.co.uk (our own website)' : isEbay(kase) ? 'eBay UK (reply is an eBay message, max 2000 characters)' : 'Amazon UK',
     return_label: kase.return_label_attached ? `ATTACHED to this reply (Royal Mail Tracked Returns, ${kase.return_label_attached})` : 'none',
   }
   const stamp = (v: string | null | undefined) => (v ? new Date(v).toISOString().slice(0, 16).replace('T', ' ') : 'unknown')
@@ -206,7 +213,8 @@ export function buildPayload(kase: CaseRow, messages: MessageRow[], opts: { even
   // Saisales: the Shopify order summary (no names, emails, phones or addresses by construction; redacted again to be sure).
   const safeFacts = (f: unknown) => { try { return JSON.parse(redactPii(JSON.stringify(f), kase)) } catch { return f } }
   const shopifyOrder = isSaisales(kase) ? (kase.shopify_order ? safeFacts(kase.shopify_order) : 'none matched') : undefined
-  return { caseInput, thread, events, ...(shopifyOrder !== undefined ? { shopifyOrder } : {}) }
+  const ebayOrder = isEbay(kase) ? (kase.ebay_order ? safeFacts(kase.ebay_order) : 'none matched') : undefined
+  return { caseInput, thread, events, ...(shopifyOrder !== undefined ? { shopifyOrder } : {}), ...(ebayOrder !== undefined ? { ebayOrder } : {}) }
 }
 
 export async function generateDraft(
@@ -222,7 +230,8 @@ export async function generateDraft(
 
   const modeBlock = mode === 'customer' ? '' : `${MODE_INSTRUCTIONS[mode]}\nIn this mode the "reply" field holds the text to paste, not an email to the customer.\n\n`
   const eventsBlock = payload.events.length ? `AMAZON EVENTS ON THIS ORDER:\n${JSON.stringify(payload.events, null, 2)}\n\n` : ''
-  const shopifyBlock = 'shopifyOrder' in payload ? `SHOPIFY ORDER (Saisales.co.uk):\n${JSON.stringify((payload as any).shopifyOrder, null, 2)}\n\n` : ''
+  const shopifyBlock = ('shopifyOrder' in payload ? `SHOPIFY ORDER (Saisales.co.uk):\n${JSON.stringify((payload as any).shopifyOrder, null, 2)}\n\n` : '')
+    + ('ebayOrder' in payload ? `EBAY ORDER:\n${JSON.stringify((payload as any).ebayOrder, null, 2)}\n\n` : '')
   // Revision: the agent read the previous draft and asked for specific changes. The policy still wins over the guidance.
   const revisionBlock = opts.revision?.guidance?.trim()
     ? `\n\nPREVIOUS DRAFT (rejected by the agent):\n${opts.revision.previousDraft.slice(0, 6000)}\n\nCHANGES THE AGENT WANTS:\n${opts.revision.guidance.trim().slice(0, 2000)}\n\nRewrite the reply applying these changes. Keep everything else that was correct. If a requested change would break the policy above, do NOT apply it; say why under staff_notes instead.`
@@ -233,7 +242,7 @@ export async function generateDraft(
 
   // Knowledge base (staff-added rules) is appended AFTER the policy file; the file itself is never changed.
   const kbRules = opts.kbRules ?? []
-  const systemMsg = assembleSystemPrompt(opts.customPrompt, kbRules, isSaisales(kase) ? 'shopify' : 'amazon')
+  const systemMsg = assembleSystemPrompt(opts.customPrompt, kbRules, promptChannel(kase))
 
   // Hard guard: attachments are summarised as counts only. If any file content ever reaches this point, abort.
   assertNoAttachmentContent(userMsg)
@@ -279,9 +288,10 @@ export async function generateDraft(
   return { result, payload, mode, kbRuleIds: kbRules.map((r) => r.id), systemPrompt: systemMsg }
 }
 
-/** Order is fixed: policy file → (Saisales channel overlay) → manager's custom prompt → knowledge-base rules. The policy always comes first. */
-export function assembleSystemPrompt(customPrompt: string | null | undefined, kbRules: KbRule[], channel: 'amazon' | 'shopify' = 'amazon'): string {
-  return instructions + (channel === 'shopify' ? '\n\n' + saisalesInstructions : '') + customPromptBlock(customPrompt) + kbPromptBlock(kbRules)
+/** Order is fixed: policy file → (Saisales / eBay channel overlay) → manager's custom prompt → knowledge-base rules. The policy always comes first. */
+export function assembleSystemPrompt(customPrompt: string | null | undefined, kbRules: KbRule[], channel: PromptChannel = 'amazon'): string {
+  const overlay = channel === 'shopify' ? '\n\n' + saisalesInstructions : channel === 'ebay' ? '\n\n' + ebayInstructions : ''
+  return instructions + overlay + customPromptBlock(customPrompt) + kbPromptBlock(kbRules)
 }
 
 export type ServerFinding = { rule: string; severity: 'fail' | 'warn'; detail: string }
@@ -311,7 +321,7 @@ export function serverChecks(draft: string, kase: CaseRow, mode: DraftMode = 'cu
   if (kase.customer_email && d.includes(kase.customer_email.toLowerCase())) add('pii', 'fail', 'Contains the customer email address')
   // Amazon order IDs (ddd-ddddddd-ddddddd) look like phone numbers to the regex — strip them first.
   // IMEIs (15 digits) are allowed in replies; strip them too, or the phone regex (no leading \\b) matches inside ~40% of them.
-  const draftNoOrders = draft.replace(/\b\d{3}-\d{7}-\d{7}\b/g, '[order]').replace(/\b\d{15}\b/g, '[imei]')
+  const draftNoOrders = draft.replace(/\b\d{3}-\d{7}-\d{7}\b/g, '[order]').replace(/\b\d{2}-\d{5}-\d{5}\b/g, '[order]').replace(/\b\d{15}\b/g, '[imei]')
   if (/(?:\+44[\s-]?\(?0?\)?|\(?0)\d{2,4}\)?[\s-]?\d{3,4}[\s-]?\d{3,4}\b/.test(draftNoOrders) && !paidRepairApproved(kase))
     add('pii', 'fail', 'Repeats a phone number in the reply')
   if (kase.customer_address) {
@@ -359,9 +369,19 @@ export function serverChecks(draft: string, kase: CaseRow, mode: DraftMode = 'cu
 
   const saisales = isSaisales(kase)
   // ── Never mention refurbed to Amazon customers (Saisales: never point our own customers at a rival marketplace either)
-  if (!toAmazon && /\brefurbed\b/.test(d)) add('never_refurbed', 'fail', saisales ? 'Mentions "refurbed" (another marketplace) to a Saisales customer' : 'Mentions "refurbed" to an Amazon customer')
+  if (!toAmazon && /\brefurbed\b/.test(d)) add('never_refurbed', 'fail', saisales ? 'Mentions "refurbed" (another marketplace) to a Saisales customer' : isEbay(kase) ? 'Mentions "refurbed" (another marketplace) to an eBay buyer' : 'Mentions "refurbed" to an Amazon customer')
   // ── Saisales replies are about our own website: no Amazon processes
   if (saisales && !toAmazon && /\b(amazon|a-to-z|a to z claim|seller central)\b/.test(d)) add('saisales_amazon', 'fail', 'Mentions Amazon in a reply to a Saisales.co.uk customer')
+  // ── eBay: everything stays on eBay. eBay removes messages with contact details or links and can restrict the account.
+  const ebay = isEbay(kase)
+  if (ebay && !toAmazon) {
+    if (/\b(amazon|a-to-z|a to z claim|seller central|saisales)\b/.test(d)) add('ebay_other_channel', 'fail', 'Mentions Amazon or Saisales in a reply to an eBay buyer')
+    if (/[^\s@<>()]+@[^\s@<>()]+\.[a-z]{2,}/i.test(draft)) add('ebay_contact_details', 'fail', 'Contains an email address (eBay does not allow contact details in messages)')
+    if (/\bhttps?:\/\/|\bwww\.|\b[a-z0-9-]+\.(?:co\.uk|com|net|org|uk|io)\b(?!\s*(?:account|order))/i.test(draft)) add('ebay_links', 'fail', 'Contains a link or web address (eBay does not allow links that take the buyer off eBay)')
+    if (/\b(?:\+44|0)\s?\d{2,4}[\s-]?\d{3,4}[\s-]?\d{3,4}\b/.test(draftNoOrders.replace(/\[imei\]/g, ''))) add('ebay_contact_details', 'fail', 'Contains a phone number (eBay does not allow contact details in messages)')
+    if (/\b(whatsapp|text us|message us on|email us|outside (?:of )?ebay|off[- ]ebay|pay (?:us )?directly|bank transfer|paypal me)\b/.test(d)) add('ebay_off_platform', 'fail', 'Takes the buyer off eBay (contact, payment or return outside eBay)')
+    if (draft.trim().length > 2000) add('ebay_length', 'fail', `Over eBay's 2,000-character message limit (${draft.trim().length}). Shorten it.`)
+  }
 
   // ── Never say "waterproof"
   if (/\bwaterproof\b/.test(d)) add('never_waterproof', 'fail', 'Says "waterproof"')
@@ -440,14 +460,14 @@ export function serverChecks(draft: string, kase: CaseRow, mode: DraftMode = 'cu
     add('return_checklist', 'warn', 'Arranges a return but omits the return checklist (sign out of iCloud/Find My, factory reset, remove SIM, pack securely)')
 
   // ── Off-platform (bank transfer for accepted repair handled above). Saisales: our website IS the platform.
-  if (!saisales && /\b(paypal|outside (?:of )?amazon|off[- ]amazon|our website|direct(?:ly)? (?:from|with) us\b)/.test(d)) add('off_platform', 'fail', 'References off-platform dealings')
+  if (!saisales && !ebay && /\b(paypal|outside (?:of )?amazon|off[- ]amazon|our website|direct(?:ly)? (?:from|with) us\b)/.test(d)) add('off_platform', 'fail', 'References off-platform dealings')
 
   // ── Format (customer emails only)
   if (!toAmazon) {
     if (!new RegExp(`\\b${escapeReLocal(kase.customer_first_name)}\\b`, 'i').test(draft)) add('greeting', 'warn', 'Does not address the customer by first name')
     if (!/customer support team/i.test(draft)) add('signoff', 'warn', 'Missing the "Kind regards, Customer Support Team" sign-off')
     if (/\u2014/.test(draft)) add('style_em_dash', 'warn', 'Contains an em dash (seller prefers none)')
-    if (draft.length > 4000 && !saisales) add('length', 'warn', `Over 4,000 characters (${draft.length}); Amazon Messages may truncate`)
+    if (draft.length > 4000 && !saisales && !ebay) add('length', 'warn', `Over 4,000 characters (${draft.length}); Amazon Messages may truncate`)
     if (/\b(?:i will|i'll|i have|i've|i am|i'm|i can|i would)\b/i.test(draft)) add('style_we', 'warn', 'Uses "I" instead of "we"')
   } else {
     // Seller Central / Amazon statements: placeholders must be filled before use
