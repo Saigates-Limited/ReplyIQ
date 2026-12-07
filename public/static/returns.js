@@ -520,7 +520,7 @@ window.RiqReturns = function (h) {
     const vp = page.getViewport({ scale: 3 })
     const cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height)
     const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height)
-    await page.render({ canvasContext: ctx, viewport: vp }).promise
+    await page.render({ canvasContext: ctx, viewport: vp, intent: 'print' }).promise // 'print' renders without requestAnimationFrame, so it also finishes when the tab is in the background
     const d = ctx.getImageData(0, 0, cv.width, cv.height).data
     let x0 = cv.width, y0 = cv.height, x1 = 0, y1 = 0
     for (let y = 0; y < cv.height; y += 2) for (let x = 0; x < cv.width; x += 2) { const i = (y * cv.width + x) * 4; if (d[i] < 200 || d[i + 1] < 200 || d[i + 2] < 200) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y } }
