@@ -1905,6 +1905,10 @@
             <h2 class="font-semibold mb-2"><i class="fas fa-sterling-sign mr-2 text-slate-400"></i>ReplyIQ OpenAI spend by month</h2>
             <div id="spend-body" class="text-sm text-slate-500">checking…</div>
           </div>` : ''}
+          ${isManager ? `<div class="bg-white rounded-xl shadow-sm p-5 lg:col-span-2" id="deviceiq-card">
+            <h2 class="font-semibold mb-2"><i class="fas fa-right-left mr-2 text-slate-400"></i>DeviceIQ returns feed and Royal Mail tracking</h2>
+            <div id="deviceiq-body" class="text-sm text-slate-500">checking…</div>
+          </div>` : ''}
           <div class="bg-white rounded-xl shadow-sm p-5 lg:col-span-2" id="closed-card">
             <h2 class="font-semibold mb-2"><i class="fas fa-moon mr-2 text-slate-400"></i>Weekend and bank holiday replies</h2>
             <div id="closed-body" class="text-sm text-slate-500">checking…</div>
@@ -1963,6 +1967,7 @@
     loadClosedCard()
     shopifyUI?.settingsCard(document.getElementById('shopify-card'))
     if (isManager) loadSpendCard()
+    if (isManager) loadDeviceiqCard()
     if (isManager) axios.get('/api/prompt').then(({ data }) => { const el = document.getElementById('prompt-summary'); if (!el) return; el.innerHTML = data.migration_needed ? `<span class="text-amber-700"><i class="fas fa-database mr-1"></i>Run <code>db/migrations/${esc(data.migration_needed)}</code> first</span>` : data.current && data.current.body.trim() ? `<span class="text-emerald-700"><i class="fas fa-circle-check mr-1"></i>v${data.current.version} in force</span> · ${data.current.body.trim().length} chars · saved ${dayjs(data.current.created_at).fromNow()} by ${esc(data.current.created_by_name || '—')}` : '<span class="text-slate-500">No custom prompt yet — the model gets the policy file and knowledge base only.</span>' }).catch(() => {})
     axios.get('/api/spapi/status').then(({ data }) => { const el = document.getElementById('spapi-state'); if (el) el.innerHTML = data.configured ? '<span class="text-emerald-700"><i class="fas fa-circle-check mr-1"></i>Configured</span>' : '<span class="text-amber-700"><i class="fas fa-circle-exclamation mr-1"></i>Not configured</span>' }).catch(() => {})
     document.getElementById('spapi-test')?.addEventListener('click', async (e) => {
@@ -2016,6 +2021,39 @@
       const key = document.getElementById('spend-key').value.trim(); if (!key) return
       e.target.disabled = true
       try { await axios.put('/api/openai-spend/key', { key }); toast('Admin key saved'); loadSpendCard(true) } catch (err) { toast(err.response?.data?.error || err.message, 'err'); e.target.disabled = false }
+    })
+  }
+
+  // DeviceIQ link (7 Dec 2026): read-only returns feed token + Royal Mail tracking for returns. Manager only.
+  async function loadDeviceiqCard(shownToken) {
+    const el = document.getElementById('deviceiq-body'); if (!el) return
+    let d
+    try { ({ data: d } = await axios.get('/api/deviceiq-admin/status')) } catch (err) { el.textContent = err.response?.data?.error || err.message; return }
+    const t = d.token || {}, tr = d.tracking || {}
+    el.innerHTML = `
+      <p class="mb-2">DeviceIQ pulls returns from ReplyIQ's register with <span class="font-mono text-xs">GET ${location.origin}/api/deviceiq/returns?since=&lt;ISO time&gt;</span> and a bearer token. No customer names, addresses, emails or phone numbers are sent.</p>
+      ${shownToken ? `<div class="my-2 p-2 rounded-md bg-amber-50 border border-amber-300 text-amber-900"><b>Copy this token now; it is not shown again.</b> Give it to DeviceIQ's developer for its server secrets (not chat or email).<div class="mt-1 font-mono text-xs break-all select-all bg-white border rounded p-1">${esc(shownToken)}</div></div>` : ''}
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        ${t.issued ? `<span>Token ending <b class="font-mono">…${esc(t.last4)}</b>, issued ${fmtDateTime(t.created_at)}${t.last_used_at ? `, last used ${fmtDateTime(t.last_used_at)}` : ', not used yet'}.</span>
+          <button id="diq-rotate" class="px-2 py-1 rounded border text-xs">Rotate</button><button id="diq-revoke" class="px-2 py-1 rounded border border-red-300 text-red-700 text-xs">Revoke</button>`
+        : `<span>No token issued.</span><button id="diq-issue" class="px-2 py-1 rounded bg-slate-900 text-white text-xs">Issue token</button>`}
+      </div>
+      <p>Royal Mail tracking: ${tr.configured ? `<b class="text-emerald-700">on</b>, checked at :45 before each DeviceIQ pull (hourly 08:45–17:45 weekdays, 16:45 weekends).` : `<b class="text-amber-700">not set up</b>: add the Worker secrets <span class="font-mono text-xs">RM_TRACKING_CLIENT_ID</span> and <span class="font-mono text-xs">RM_TRACKING_CLIENT_SECRET</span> from the Royal Mail developer account.`}
+        ${tr.migration_needed ? ' Run migration 0035 first.' : ` Watching ${tr.watching ?? 0} returns; ${tr.delivered_not_received ?? 0} delivered but not yet received; ${tr.stale ?? 0} with no update for 30 days (carrier claim).${tr.last_check ? ` Last check ${fmtDateTime(tr.last_check)}.` : ''}`}
+        ${tr.configured ? '<button id="diq-check" class="ml-1 px-2 py-1 rounded border text-xs">Check now</button>' : ''}</p>`
+    const issue = async () => { try { const { data } = await axios.post('/api/deviceiq-admin/token'); loadDeviceiqCard(data.token) } catch (err) { toast(err.response?.data?.error || err.message, 'err') } }
+    document.getElementById('diq-issue')?.addEventListener('click', issue)
+    document.getElementById('diq-rotate')?.addEventListener('click', (e) => {
+      if (e.target.dataset.sure) return issue()
+      e.target.dataset.sure = '1'; e.target.textContent = 'Click again: the old token stops working'
+    })
+    document.getElementById('diq-revoke')?.addEventListener('click', async (e) => {
+      if (!e.target.dataset.sure) { e.target.dataset.sure = '1'; e.target.textContent = 'Click again to revoke'; return }
+      try { await axios.delete('/api/deviceiq-admin/token'); toast('Token revoked'); loadDeviceiqCard() } catch (err) { toast(err.response?.data?.error || err.message, 'err') }
+    })
+    document.getElementById('diq-check')?.addEventListener('click', async (e) => {
+      e.target.disabled = true; e.target.textContent = 'Checking…'
+      try { const { data } = await axios.post('/api/deviceiq-admin/tracking/check'); toast(`Checked ${data.checked ?? 0}: ${data.changed ?? 0} changed, ${data.delivered ?? 0} delivered, ${data.not_found ?? 0} not found`); loadDeviceiqCard() } catch (err) { toast(err.response?.data?.error || err.message, 'err'); e.target.disabled = false }
     })
   }
 

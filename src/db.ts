@@ -11,6 +11,8 @@ export type Bindings = {
   SHOPIFY_SHOP?: string          // Saisales store, e.g. "a6fdb4" (the *.myshopify.com name)
   SHOPIFY_CLIENT_ID?: string     // Dev Dashboard app installed on that store (client credentials grant)
   SHOPIFY_CLIENT_SECRET?: string
+  RM_TRACKING_CLIENT_ID?: string     // Royal Mail Tracking API v2 (returns tracking for DeviceIQ); Worker secret
+  RM_TRACKING_CLIENT_SECRET?: string
   ASSETS: Fetcher            // Workers static assets binding (public/)
 }
 

@@ -27,6 +27,8 @@ import { autoReplyApi } from './routes/autoReply'
 import { spendApi } from './routes/spend'
 import { runAutoReplies } from './autoReply'
 import { redactPii } from './ai'
+import { deviceiqPublic, deviceiqAdmin } from './routes/deviceiq'
+import { trackingSlot, runTrackingChecks } from './deviceiq/rmTracking'
 import { page, loginPage, setupPage, privacyPage } from './page'
 
 const app = new Hono<{ Bindings: Bindings; Variables: Vars }>()
@@ -104,6 +106,7 @@ app.get('/setup', async (c) => {
   return c.html(setupPage())
 })
 app.route('/api/auth', authPublic)
+app.route('/api/deviceiq', deviceiqPublic) // DeviceIQ returns feed: bearer token, no session (registered before requireAuth)
 // Return label image for Seller Central's upload box (random 7-day token; CORS open to sellercentral.amazon.co.uk only).
 app.get('/label/:token', publicLabel)
 
@@ -132,6 +135,7 @@ app.route('/api/invoices', invoicesApi) // invoice generator (migration 0023)
 app.route('/api/openai-spend', spendApi) // OpenAI cost per month (manager)
 app.route('/api/auto-reply', autoReplyApi) // replies while closed (weekends, UK bank holidays)
 app.route('/api/shopify', shopifyApi) // Saisales.co.uk: order on a case, refunds, returns, labels (migration 0029)
+app.route('/api/deviceiq-admin', deviceiqAdmin) // manager: DeviceIQ token, Royal Mail tracking status
 app.route('/api/carrier', carrierApi) // carrier desk: Royal Mail / DPD / FedEx / Evri investigations and claims
 
 // SPA pages
@@ -205,6 +209,16 @@ app.onError((err, c) => {
 // Pattern pass for the clean-up: the same redaction used before text goes to OpenAI (emails, phones, postcodes, street lines).
 const purgePatterns = (t: string) => redactPii(t, { customer_first_name: '' } as any)
 
+/** True if this job already ran in this slot; otherwise records the slot and returns false. */
+async function alreadyRanSlot(sql: ReturnType<typeof getDb>, job: string, slot: string) {
+  const key = `last_slot_${job}`
+  const [r] = await sql`SELECT value FROM app_settings WHERE key = ${key}`
+  const v = typeof r?.value === 'string' ? JSON.parse(r.value) : r?.value
+  if (v?.slot === slot) return true
+  await sql`INSERT INTO app_settings (key, value, updated_at) VALUES (${key}, ${sql.json({ slot } as any)}, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
+  return false
+}
+
 // Worker entry: HTTP + cron. The scheduled handler syncs mail; the only thing it sends is closed-day replies, and only when a manager has switched them on.
 export default {
   fetch: app.fetch,
@@ -236,6 +250,14 @@ export default {
             console.log('carrier sync', JSON.stringify({ ...cr, ...pr }))
           } catch (e) {
             if (!/relation "(carrier_|app_settings)/.test(String((e as Error)?.message))) console.error('carrier sync failed', e)
+          }
+          // Royal Mail tracking for returns (DeviceIQ brief, Part 4): at :45 before each DeviceIQ pull (hourly 09–18 weekdays,
+          // 17:00 weekends), once per slot. Needs RM_TRACKING_CLIENT_ID/SECRET; read-only towards Royal Mail.
+          try {
+            const slot = trackingSlot(new Date())
+            if (slot && !(await alreadyRanSlot(sql, 'rm_tracking', slot))) console.log('rm tracking', JSON.stringify(await runTrackingChecks(env as any, sql)))
+          } catch (e) {
+            if (!/column|relation/.test(String((e as Error)?.message))) console.error('rm tracking failed', e)
           }
           // Daily "refund without return" check at 07:00 Europe/London. Cron fires 06:00 and 07:00 UTC (see wrangler.jsonc);
           // only the one that is 07:00 in London runs, and only once a day. Read-only towards Gmail; sends nothing.
