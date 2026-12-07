@@ -23,7 +23,7 @@
     "@hono/vite-build": "^1.11.1",
     "@hono/vite-dev-server": "^0.26.1",
     "tsx": "^4.19.2",
-    "vite": "^8.1.4",
+    "vite": "^8.4.1",
     "wrangler": "^4.110.0"
   }
 }
