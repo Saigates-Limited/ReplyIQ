@@ -9,6 +9,27 @@ window.RiqReturns = function (h) {
   const opt = (map, cur, blank = '— choose —') => `<option value="">${blank}</option>` + Object.entries(map).map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${esc(l)}</option>`).join('')
 
   const STATUS_CLS = { label_needed: 'bg-violet-100 text-violet-800', expected: 'bg-slate-100 text-slate-700', received: 'bg-sky-100 text-sky-800', inspected: 'bg-indigo-100 text-indigo-800', outcome_agreed: 'bg-amber-100 text-amber-800', closed: 'bg-emerald-100 text-emerald-800' }
+  // On-page question box in place of the browser's prompt(). Opens under the button that asked
+  // (as a table row when the button is in a table) and resolves to the typed text, or null on Cancel/Esc.
+  const askInline = (anchor, question, { placeholder = '', value = '', optional = false } = {}) => new Promise((resolve) => {
+    document.querySelectorAll('.riq-ask').forEach((x) => x.remove())
+    const row = anchor.closest('tr')
+    const box = document.createElement(row ? 'tr' : 'div')
+    box.className = 'riq-ask'
+    const inner = `<div class="my-2 p-3 rounded-lg border border-sky-300 bg-sky-50 text-sm text-left">
+        <label class="block text-slate-700 mb-1">${esc(question)}</label>
+        <div class="flex gap-2"><input class="flex-1 border border-slate-300 rounded px-2 py-1 font-mono text-xs" placeholder="${esc(placeholder)}" value="${esc(value)}">
+        <button type="button" data-ok class="px-3 py-1 rounded bg-sky-700 text-white">OK</button>
+        <button type="button" data-no class="px-3 py-1 rounded border border-slate-300">Cancel</button></div></div>`
+    box.innerHTML = row ? `<td colspan="${row.children.length}" class="px-4">${inner}</td>` : inner
+    if (row) row.after(box); else anchor.insertAdjacentElement('afterend', box)
+    const input = box.querySelector('input'); input.focus()
+    const done = (v) => { box.remove(); resolve(v) }
+    const ok = () => { const v = input.value.trim(); if (!v && !optional) { input.classList.add('border-red-500'); input.focus(); return } done(v) }
+    box.querySelector('[data-ok]').onclick = ok
+    box.querySelector('[data-no]').onclick = () => done(null)
+    input.onkeydown = (e) => { if (e.key === 'Enter') ok(); else if (e.key === 'Escape') done(null) }
+  })
   const pill = (txt, cls) => `<span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${cls}">${txt}</span>`
   let L = null // labels from the server
   const lbl = (group, v) => (L && L[group] && L[group][v]) || v || '—'
@@ -417,7 +438,7 @@ window.RiqReturns = function (h) {
     dry.onclick = () => runImport(false)
     const commit = document.getElementById('imp-commit'); if (commit) commit.onclick = () => { if (confirm(`Write ${st.preview.importable} return(s) to ReplyIQ? This cannot be undone from the screen.`)) runImport(true) }
     app.querySelectorAll('[data-skumap]').forEach((sel) => (sel.onchange = () => { if (sel.value) importState.overrides[sel.dataset.skumap] = sel.value; else delete importState.overrides[sel.dataset.skumap] }))
-    const addSku = document.getElementById('imp-addsku'); if (addSku) addSku.onclick = async () => { const sku = prompt('New SKU (letters, digits, - . _):'); if (!sku) return; try { await axios.post('/api/returns/lookups/sku', { sku }); toast('SKU added'); runImport(false) } catch (e) { err(e) } }
+    const addSku = document.getElementById('imp-addsku'); if (addSku) addSku.onclick = async () => { const sku = await askInline(addSku, 'New SKU (letters, digits, - . _):'); if (!sku) return; try { await axios.post('/api/returns/lookups/sku', { sku }); toast('SKU added'); runImport(false) } catch (e) { err(e) } }
   }
   async function runImport(commit) {
     const st = importState; if (!st) return
@@ -614,7 +635,7 @@ window.RiqReturns = function (h) {
     app.querySelectorAll('[data-up]').forEach((b) => (b.onclick = async () => { try { await axios.post(`/api/return-labels/${b.dataset.up}/uploaded`, { via: 'staff' }); toast('Marked as saved on Amazon'); reload() } catch (e) { err(e) } }))
     app.querySelectorAll('[data-void]').forEach((b) => (b.onclick = async () => { if (!confirm('Void this label? Nothing is cancelled at Royal Mail.')) return; try { await axios.post(`/api/return-labels/${b.dataset.void}/void`); reload() } catch (e) { err(e) } }))
     app.querySelectorAll('[data-match]').forEach((b) => (b.onclick = async () => {
-      const order = (prompt(`Amazon order number for label ${b.dataset.trk}:`) || '').trim()
+      const order = (await askInline(b, `Amazon order number for label ${b.dataset.trk}:`, { placeholder: '204-4119044-0651506' })) || ''
       if (!order) return
       try {
         let png = null
@@ -625,7 +646,8 @@ window.RiqReturns = function (h) {
       } catch (e) { err(e) }
     }))
     app.querySelectorAll('[data-trk-res]').forEach((b) => (b.onclick = async () => {
-      const note = b.dataset.trkRes === 'moving' ? (prompt('What does the tracking page say? (e.g. "Item received at Wolverhampton DO, 3 Dec")') || '') : ''
+      let note = ''
+      if (b.dataset.trkRes === 'moving') { note = await askInline(b, 'What does the tracking page say? (optional)', { placeholder: 'Item received at Wolverhampton DO, 3 Dec', optional: true }); if (note === null) return }
       try { await axios.post(`/api/return-labels/${b.dataset.id}/tracking`, { result: b.dataset.trkRes, note }); toast(b.dataset.trkRes === 'moving' ? 'Parcel moving — off the 14-day list' : 'Check recorded'); reload() } catch (e) { err(e) }
     }))
     app.querySelectorAll('[data-closed]').forEach((b) => (b.onclick = async () => {
@@ -634,7 +656,7 @@ window.RiqReturns = function (h) {
     }))
     app.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => { if (!confirm('Cancel this label request? Only do this if no label was made on the Royal Mail portal.')) return; try { await axios.post(`/api/return-labels/${b.dataset.cancel}/cancel`); reload() } catch (e) { err(e) } }))
     document.getElementById('rl-req').onclick = async () => {
-      const order = (prompt('Amazon order number for the return (e.g. 204-4119044-0651506):') || '').trim()
+      const order = (await askInline(document.getElementById('rl-req'), 'Amazon order number for the return:', { placeholder: '204-4119044-0651506' })) || ''
       if (!order) return
       const send = (replace) => axios.post('/api/return-labels/request', { order_id: order, replace })
       try {
@@ -667,9 +689,11 @@ window.RiqReturns = function (h) {
       const f = fileIn.files[0]; if (!f) return
       try {
         const data = await blobToB64(f)
-        let tracking = (f.name.match(/[A-Z]{2}\d{9}GB/i) || [])[0] || prompt('Tracking number on this label (e.g. XF744948407GB):') || ''
+        const upBtn = document.getElementById('rl-upload')
+        let tracking = (f.name.match(/[A-Z]{2}\d{9}GB/i) || [])[0] || ''
+        if (!tracking) { tracking = await askInline(upBtn, `Tracking number on ${f.name}:`, { placeholder: 'XF744948407GB' }); if (tracking === null) return }
         let order = (f.name.match(ORDER_RE) || [])[1] || ''
-        if (/png$/i.test(f.type) && !order) order = (prompt('Amazon order number for this label:') || '').trim()
+        if (/png$/i.test(f.type) && !order) { order = await askInline(upBtn, `Amazon order number for ${f.name}:`, { placeholder: '204-4119044-0651506' }); if (order === null) return }
         const { data: r } = await axios.post('/api/return-labels/upload', { filename: f.name, data, tracking, order_id: order })
         toast(r.status === 'ready' ? 'Label added and matched' : 'Label added'); reload()
       } catch (e) { err(e) } finally { fileIn.value = '' }
