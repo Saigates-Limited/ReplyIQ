@@ -1098,10 +1098,10 @@
       document.getElementById('send-btn')?.addEventListener('click', () => sendWithUndo(ensureSaved))
       document.getElementById('approve-send-btn')?.addEventListener('click', () => sendWithUndo(async () => {
         const saved = await ensureSaved()
-        if (saved.status !== 'approved') { const { data } = await axios.post(`/api/drafts/${d.id}/approve`); Object.assign(d, data.draft) }
+        if (saved.status !== 'approved') { const { data } = await axios.post(`/api/drafts/${d.id}/approve`, { draft_text: saved.draft_text }); Object.assign(d, data.draft) }
         return d
       }))
-      document.getElementById('approve-btn')?.addEventListener('click', () => act(async () => { await ensureSaved(); await axios.post(`/api/drafts/${d.id}/approve`) }, 'Approved'))
+      document.getElementById('approve-btn')?.addEventListener('click', () => act(async () => { const saved = await ensureSaved(); await axios.post(`/api/drafts/${d.id}/approve`, { draft_text: saved.draft_text }) }, 'Approved'))
       document.getElementById('request-btn')?.addEventListener('click', () => act(async () => {
         await ensureSaved()
         await axios.post(`/api/drafts/${d.id}/request-approval`, { note: document.getElementById('approval-note')?.value || '' })
@@ -1793,7 +1793,7 @@
           <details class="text-xs"><summary class="cursor-pointer text-slate-600">${esc(String(r.draft_text || '').replace(/\s+/g, ' ').slice(0, 160))}${(r.draft_text || '').length > 160 ? '…' : ''}</summary><pre class="message-body mt-2 bg-slate-50 border border-slate-200 rounded p-2 max-h-64 overflow-auto font-sans whitespace-pre-wrap">${esc(r.draft_text || '')}</pre></details>
           ${data.manager ? `<div class="mt-2 flex flex-wrap gap-2 justify-end"><a href="/cases/${r.case_id}" data-link class="px-3 py-1 rounded-md border border-slate-300 bg-white text-xs">Open case</a><button data-reject="${r.id}" class="px-3 py-1 rounded-md border border-red-300 text-red-700 text-xs hover:bg-red-50"><i class="fas fa-xmark mr-1"></i>Reject</button><button data-approve="${r.id}" class="px-3 py-1 rounded-md bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700"><i class="fas fa-check mr-1"></i>Approve</button></div>` : ''}
         </article>`).join('')}</div></section>`
-    el.querySelectorAll('[data-approve]').forEach((b) => (b.onclick = async () => { b.disabled = true; try { await axios.post(`/api/drafts/${b.dataset.approve}/approve`); toast('Approved — the agent can now send it'); refreshBadges(); renderApprovalsStrip() } catch (e) { toast(e.response?.data?.error || e.message, 'err'); b.disabled = false } }))
+    el.querySelectorAll('[data-approve]').forEach((b) => (b.onclick = async () => { b.disabled = true; try { await axios.post(`/api/drafts/${b.dataset.approve}/approve`, { draft_text: (rows.find((x) => String(x.id) === b.dataset.approve) || {}).draft_text }); toast('Approved — the agent can now send it'); refreshBadges(); renderApprovalsStrip() } catch (e) { toast(e.response?.data?.error || e.message, 'err'); b.disabled = false } }))
     el.querySelectorAll('[data-reject]').forEach((b) => (b.onclick = async () => { const reason = prompt('Reason for sending this back (the agent sees it):', ''); if (reason === null) return; if (reason.trim().length < 3) return toast('Give a short reason', 'err'); try { await axios.post(`/api/drafts/${b.dataset.reject}/reject`, { reason }); toast('Sent back to the agent'); refreshBadges(); renderApprovalsStrip() } catch (e) { toast(e.response?.data?.error || e.message, 'err') } }))
   }
 

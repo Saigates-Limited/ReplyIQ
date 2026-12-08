@@ -257,10 +257,21 @@ export function splitRefund(amount: number, maxRefundable: number, sources: { ga
 }
 
 /** Who may refund this much: agents up to £15, managers any amount. */
-export function refundAllowed(role: string, amount: number): { ok: true } | { ok: false; error: string } {
+/** Agents may refund up to £15 per order in total, counting every earlier refund on that order (security audit 6 Dec 2026:
+ *  otherwise £45 could go out as three £15 refunds). Managers have no limit. `earlier` = what this order has already had
+ *  refunded, plus ReplyIQ refunds still in progress. */
+export function refundAllowed(role: string, amount: number, earlier = 0): { ok: true } | { ok: false; error: string } {
   if (role === 'manager') return { ok: true }
-  if (amount <= AGENT_REFUND_LIMIT + 0.001) return { ok: true }
+  const before = Math.max(0, Math.round(Number(earlier || 0) * 100) / 100)
+  if (before + amount <= AGENT_REFUND_LIMIT + 0.001) return { ok: true }
+  if (before > 0) return { ok: false, error: `This order has already had £${before.toFixed(2)} refunded. Agents can refund up to £${AGENT_REFUND_LIMIT} per order in total, so this one needs a manager.` }
   return { ok: false, error: `Refunds above £${AGENT_REFUND_LIMIT} need a manager. Ask a manager to issue this refund.` }
+}
+
+/** Total already refunded on a Shopify order (Admin API refunds[].totalRefundedSet). */
+export function refundedSoFar(order: any): number {
+  const t = (order?.refunds ?? []).reduce((s: number, r: any) => s + Number(r?.totalRefundedSet?.shopMoney?.amount ?? 0), 0)
+  return Math.round(t * 100) / 100
 }
 
 export async function createRefund(env: Bindings, sql: Sql | null, orderGid: string, plan: RefundPlan, opts: { note: string; notify: boolean; idempotencyKey: string }) {
