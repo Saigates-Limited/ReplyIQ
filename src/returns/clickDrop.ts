@@ -20,22 +20,39 @@ export const RETURN_ADDRESS = {
 export type CdEnv = Bindings & { CLICK_AND_DROP_API_KEY?: string }
 export const cdConfigured = (env: CdEnv) => Boolean(env.CLICK_AND_DROP_API_KEY?.trim())
 
+export type CdOutcome = 'rejected' | 'auth' | 'rate_limited' | 'unavailable' | 'bad_response'
+/** status = what ReplyIQ answers. outcome = what happened at Royal Mail. ambiguous = the label MAY exist at Royal Mail even
+ *  though we got no usable answer (timeout / 5xx / answer without a tracking number on POST): never retry those blind. */
 export class ClickDropError extends Error {
-  constructor(message: string, public status: number) { super(message) }
+  constructor(message: string, public status: number, public outcome: CdOutcome = 'rejected', public ambiguous = false,
+              public httpStatus: number | null = null, public retryAfterSec: number | null = null) { super(message) }
 }
+export const CD_TIMEOUT_MS = 20_000
 
 async function cdFetch(env: CdEnv, path: string, init: RequestInit = {}) {
   const key = env.CLICK_AND_DROP_API_KEY?.trim()
-  if (!key) throw new ClickDropError('Click & Drop is not set up yet: add the CLICK_AND_DROP_API_KEY secret to the replyiq Worker in Cloudflare', 503)
-  const res = await fetch(CD_BASE + path, { ...init, headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json', ...(init.headers || {}) } })
+  if (!key) throw new ClickDropError('Click & Drop is not set up yet: add the CLICK_AND_DROP_API_KEY secret to the replyiq Worker in Cloudflare', 503, 'auth')
+  const isPost = (init.method ?? 'GET').toUpperCase() === 'POST'
+  let res: Response
+  try {
+    res = await fetch(CD_BASE + path, { ...init, signal: AbortSignal.timeout(CD_TIMEOUT_MS), headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json', ...(init.headers || {}) } })
+  } catch (e: any) {
+    // No answer at all: for a POST we cannot know whether Royal Mail made the label.
+    throw new ClickDropError(`No answer from Royal Mail Click & Drop (${e?.name === 'TimeoutError' ? 'timed out' : 'network error'}).`, 503, 'unavailable', isPost)
+  }
   const text = await res.text()
   let body: any = null
   try { body = text ? JSON.parse(text) : null } catch { body = text }
   if (!res.ok) {
-    const msg = res.status === 401 ? 'Click & Drop refused the API key (401). Check the CLICK_AND_DROP_API_KEY secret.'
-      : res.status === 403 ? 'Click & Drop says this account may not use this call (403). Returns labels need an Online Business Account.'
-      : `Click & Drop error ${res.status}: ${cdErrorText(body)}`
-    throw new ClickDropError(msg, res.status === 401 || res.status === 403 ? 502 : res.status >= 500 ? 502 : 422)
+    const s = res.status
+    if (s === 401) throw new ClickDropError('Click & Drop refused the API key (401). Check the CLICK_AND_DROP_API_KEY secret.', 502, 'auth', false, s)
+    if (s === 403) throw new ClickDropError('Click & Drop says this account may not use this call (403). Returns labels need an Online Business Account.', 502, 'auth', false, s)
+    if (s === 429) {
+      const ra = Number(res.headers.get('Retry-After'))
+      throw new ClickDropError('Royal Mail is rate-limiting this account (5 calls a second, shared with Pack & Go). Try again in a few seconds.', 429, 'rate_limited', false, s, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 300) : null)
+    }
+    if (s >= 500) throw new ClickDropError(`Royal Mail Click & Drop is not answering properly (${s}).`, 503, 'unavailable', isPost, s)
+    throw new ClickDropError(`Click & Drop error ${s}: ${cdErrorText(body)}`, 422, 'rejected', false, s)
   }
   return body
 }
@@ -116,20 +133,14 @@ export async function decodeDoc(v: unknown): Promise<DecodedDoc> {
 
 export type CreatedReturn = { tracking: string; label: DecodedDoc; qr: DecodedDoc; uniqueItemId: string | null; serviceCode: string }
 
-/** POST /returns: make one Tracked Returns 48 label from the customer's address to Saisales.co.uk. */
-export async function cdCreateReturn(env: CdEnv, customer: ReturnAddressIn, reference: string): Promise<CreatedReturn> {
-  // Use the code Royal Mail lists for this account; fall back to TSS if the list call fails.
-  let serviceCode = CD_SERVICE_CODE
-  let list: { serviceCode: string; serviceName: string }[] = []
-  try { list = await cdReturnServices(env) } catch (e) {
-    // A bad key stops here; anything else (e.g. the list call down) falls back to TSS and lets POST /returns decide.
-    if (e instanceof ClickDropError && /\b(401|403)\b/.test(e.message)) throw e
-  }
-  if (list.length) {
-    const hit = list.find((x) => x.serviceName.toLowerCase() === CD_SERVICE_NAME.toLowerCase()) ?? list.find((x) => x.serviceCode === CD_SERVICE_CODE)
-    if (!hit) throw new ClickDropError(`Tracked Returns 48 is not on this Click & Drop account (it offers: ${list.map((x) => x.serviceName).join(', ')})`, 422)
-    serviceCode = hit.serviceCode
-  }
+/** Pick Tracked Returns 48 from Royal Mail's list (by name, else the TSS code). null = not on this account. */
+export function pickTrackedReturns48(list: { serviceCode: string; serviceName: string }[]) {
+  return list.find((x) => x.serviceName.toLowerCase() === CD_SERVICE_NAME.toLowerCase()) ?? list.find((x) => x.serviceCode === CD_SERVICE_CODE) ?? null
+}
+
+/** POST /returns: make one Tracked Returns 48 label from the customer's address to Saisales.co.uk. ONE call to Royal Mail:
+ *  the service code is looked up separately (GET /returns/services) and kept, so making a label does not also list services. */
+export async function cdCreateReturn(env: CdEnv, customer: ReturnAddressIn, reference: string, serviceCode: string = CD_SERVICE_CODE): Promise<CreatedReturn> {
   const body = {
     service: { serviceCode },
     shipment: {
@@ -140,6 +151,6 @@ export async function cdCreateReturn(env: CdEnv, customer: ReturnAddressIn, refe
   }
   const r = await cdFetch(env, '/returns', { method: 'POST', body: JSON.stringify(body) })
   const tracking = String(r?.shipment?.trackingNumber ?? '').replace(/\s+/g, '').toUpperCase()
-  if (!tracking) throw new ClickDropError('Click & Drop made no tracking number. Nothing was saved; check Click & Drop before trying again.', 502)
+  if (!tracking) throw new ClickDropError('Click & Drop answered without a tracking number. Check Click & Drop before trying again.', 502, 'bad_response', true, 200)
   return { tracking, label: await decodeDoc(r?.label), qr: await decodeDoc(r?.qrCode), uniqueItemId: r?.shipment?.uniqueItemId ?? null, serviceCode }
 }

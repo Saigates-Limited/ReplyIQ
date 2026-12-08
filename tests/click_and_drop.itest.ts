@@ -1,4 +1,5 @@
-// Integration (scratch DB with db/schema.sql + migrations to 0036): Click & Drop return labels, with Royal Mail's API faked.
+// Integration (scratch DB with db/schema.sql + migrations to 0038): Click & Drop return labels, with Royal Mail's API faked.
+// Rules added in 0038 (approval, RET- reference, lock, pause, unclear answers): tests/click_and_drop_rules.itest.ts.
 import { Hono } from 'hono'
 const postgres = (await import('postgres')).default
 const { returnLabelsApi } = await import('../src/routes/returnLabels')
@@ -8,6 +9,7 @@ const sql = postgres({ host: '/var/tmp/pgtest', port: 5499, user: 'postgres', da
 let fails = 0
 const eq = (n: string, got: unknown, want: unknown) => { const ok = JSON.stringify(got) === JSON.stringify(want); if (!ok) fails++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${n}: ${JSON.stringify(got)}${ok ? '' : ` want ${JSON.stringify(want)}`}`) }
 
+await sql`DELETE FROM app_settings WHERE key IN ('clickdrop', 'clickdrop_backoff')`
 const [u] = await sql`INSERT INTO users (email, name, role, password_hash) VALUES (${'cd' + Date.now() + '@x.co'}, 'Kuldeep', 'agent', 'x') RETURNING id`
 const app = new Hono<any>()
 app.use('*', async (c, next) => { c.set('user', { id: u.id, role: 'agent' }); await next() })
@@ -58,44 +60,55 @@ const ret1 = (await sql`INSERT INTO returns (order_id, status) VALUES ('026-2023
 calls = []
 r = await post({ order_id: '026-2023865-2133952', ...addr })
 const j1 = await r.json() as any
-eq('pdf label made', [r.status, j1.status, j1.label, j1.qr, j1.service], [201, 'new', 'application/pdf', true, 'TSS'])
+eq('pdf label made and matched at once', [r.status, j1.status, j1.label, j1.qr, j1.service], [201, 'ready', 'application/pdf', true, 'TSS'])
+eq('one services lookup, one label call', calls.map((c) => c.url.replace('https://api.parcel.royalmail.com/api/v1', '')), ['/returns/services', '/returns'])
 const sent = calls.find((c) => c.url.endsWith('/returns'))!.body
-eq('request body', [sent.service.serviceCode, sent.shipment.shippingAddress.postcode, sent.shipment.shippingAddress.countryIsoCode, sent.shipment.returnAddress.postcode, sent.shipment.customerReference.reference], ['TSS', 'TN27 0NN', 'GBR', 'WV11 1SZ', '026-2023865-2133952'])
+eq('request body', [sent.service.serviceCode, sent.shipment.shippingAddress.postcode, sent.shipment.shippingAddress.countryIsoCode, sent.shipment.returnAddress.postcode, sent.shipment.customerReference.reference], ['TSS', 'TN27 0NN', 'GBR', 'WV11 1SZ', 'RET-026-2023865-2133952'])
 const [row1] = await sql`SELECT source, status, order_id, pdf_bytes IS NOT NULL AS pdf, qr_mime, rm_item_id FROM return_labels WHERE id = ${j1.id}`
-eq('stored', row1, { source: 'clickdrop', status: 'new', order_id: '026-2023865-2133952', pdf: true, qr_mime: 'image/png', rm_item_id: 'U1' })
-eq('request row kept until match', (await sql`SELECT count(*)::int AS n FROM return_labels WHERE order_id = '026-2023865-2133952' AND status = 'requested'`)[0].n, 1)
+eq('stored', row1, { source: 'clickdrop', status: 'ready', order_id: '026-2023865-2133952', pdf: true, qr_mime: 'image/png', rm_item_id: 'U1' })
+eq('return tracking filled', (await sql`SELECT return_tracking FROM returns WHERE id = ${ret1}`)[0].return_tracking, j1.tracking)
 // QR download
 r = await app.request(`/api/return-labels/${j1.id}/qr`, {}, env('good-key') as any)
 eq('qr served', [r.status, r.headers.get('content-type'), /Royal_Mail_return_QR_HZ/.test(r.headers.get('content-disposition') || '')], [200, 'image/png', true])
 // 4. second label for the same order refused before calling Royal Mail
 calls = []
 r = await post({ order_id: '026-2023865-2133952', ...addr })
-eq('duplicate refused, no API call', [r.status, (await r.json() as any).can_replace, calls.filter((c) => c.url.endsWith('/returns')).length], [409, true, 0])
+// (the return is now Awaiting return, so the approval check refuses it first; replacing from a case is test 8)
+eq('duplicate refused, no API call', [r.status, (await r.json() as any).code, calls.filter((c) => c.url.endsWith('/returns')).length], [409, 'not_approved', 0])
 // 5. PNG label: matched at once, Return tracking filled, request cleared
 mode = 'png'
+calls = []
 const ret5 = (await sql`INSERT INTO returns (order_id, status) VALUES ('204-0299729-1958715', 'label_needed') RETURNING id`)[0].id
 r = await post({ order_id: '204-0299729-1958715', first_name: 'Bhaskar Chiratanagalla', address_line1: '7 Broadhurst Close', city: 'London', postcode: 'NW6 3QS' })
 const j5 = await r.json() as any
 const [rt5] = await sql`SELECT return_tracking, status FROM returns WHERE id = ${ret5}`
 eq('png label matched', [r.status, j5.status, rt5.return_tracking === j5.tracking, rt5.status], [201, 'ready', true, 'expected'])
 eq('no request left', (await sql`SELECT count(*)::int AS n FROM return_labels WHERE order_id = '204-0299729-1958715' AND status = 'requested'`)[0].n, 0)
+eq('service code kept: label is one call', calls.map((c) => c.url.endsWith('/returns')), [true])
 // 6. Royal Mail rejects: nothing stored, error passed on
 mode = 'error'
+await sql`INSERT INTO returns (order_id, status) VALUES ('203-1776418-8075563', 'label_needed')`
 r = await post({ order_id: '203-1776418-8075563', first_name: 'Grace', address_line1: '61 Norfolk Terrace', city: 'Cambridge', postcode: 'CB1 2NG' })
 const j6 = await r.json() as any
 eq('RM error', [r.status, /Postcode is invalid/.test(j6.error)], [422, true])
 eq('nothing stored', (await sql`SELECT count(*)::int AS n FROM return_labels WHERE order_id = '203-1776418-8075563'`)[0].n, 0)
-// 7. account without Tracked Returns 48
+// 7. account without Tracked Returns 48 (looked up when no code is kept yet)
 mode = 'noservice'
+await sql`DELETE FROM app_settings WHERE key = 'clickdrop'`
 r = await post({ order_id: '203-1776418-8075563', first_name: 'Grace', address_line1: '61 Norfolk Terrace', city: 'Cambridge', postcode: 'CB1 2NG' })
 eq('no TR48 → refused', [r.status, /not on this Click & Drop account/.test((await r.json() as any).error)], [422, true])
-// 8. replace: old label voided only after the new one is made
+// 8. replace: the return is now Awaiting return, so the desk refuses; from the case it is allowed, and the old label is voided
+//    only after the new one is made
 mode = 'pdf'
 r = await post({ order_id: '204-0299729-1958715', first_name: 'Bhaskar Chiratanagalla', address_line1: '7 Broadhurst Close', city: 'London', postcode: 'NW6 3QS', replace: true })
+eq('desk replace of an Awaiting return → not approved', [r.status, (await r.json() as any).code], [409, 'not_approved'])
+const [k8] = await sql`INSERT INTO cases (last_customer_message_at, case_ref, subject, customer_first_name, order_id, status) VALUES (now(), ${'RIQ-T' + Date.now()}, 't', 'Bhaskar', '204-0299729-1958715', 'open') RETURNING id, case_ref`
+r = await post({ order_id: '204-0299729-1958715', case_id: k8.id, first_name: 'Bhaskar Chiratanagalla', address_line1: '7 Broadhurst Close', city: 'London', postcode: 'NW6 3QS', replace: true })
 const j8 = await r.json() as any
-eq('replacement', [r.status, j8.replaced.length, (await sql`SELECT return_tracking FROM returns WHERE id = ${ret5}`)[0].return_tracking], [201, 1, null])
+eq('replacement from the case', [r.status, j8.replaced.length, j8.reference, (await sql`SELECT return_tracking FROM returns WHERE id = ${ret5}`)[0].return_tracking], [201, 1, `RET-${k8.case_ref}`, j8.tracking])
 void ret1
 
+await sql`DELETE FROM draft_files WHERE case_id = ${k8.id}`
 await sql`DELETE FROM return_labels WHERE order_id IN ('026-2023865-2133952','204-0299729-1958715','203-1776418-8075563')`
 await sql`UPDATE returns SET archived_at = now(), order_id = order_id || '-t' WHERE order_id IN ('026-2023865-2133952','204-0299729-1958715','203-1776418-8075563')`
 // (test user kept: returns reference it)

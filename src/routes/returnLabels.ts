@@ -4,7 +4,8 @@ import { Hono } from 'hono'
 import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
 import { listConnections, GmailQuotaError } from '../gmail'
-import { cdConfigured, cdReturnServices, cdCreateReturn, cleanCustomerAddress, ClickDropError, CD_SERVICE_NAME, type CdEnv } from '../returns/clickDrop'
+import { cdConfigured, type CdEnv } from '../returns/clickDrop'
+import { makeClickDropLabel, checkService, attachQrToCase, pausedUntil, savedServiceCode } from '../returns/clickdropLabels'
 import { settleSentLabels, syncLabelMail, requestLabel, REQUEST_OVERDUE_MIN, COUNTDOWN_DAYS, COUNTDOWN_WHERE, countdown, recordTrackingCheck, markClosedOnAmazon, backfillUploaded, matchLabel, attachLabelToCase, markUploaded, trackingFromFilename, normaliseTracking, b64ToBytes, isPdf, isPng, DEFAULT_COST } from '../returns/labels'
 
 export const returnLabelsApi = new Hono<{ Bindings: Bindings; Variables: Vars }>()
@@ -15,7 +16,7 @@ const missing = (e: any) => /relation "return_labels"/.test(String(e?.message))
 const needMigration = (c: any) => c.json({ error: 'Run db/migrations/0031_return_labels.sql in Supabase first.' }, 503)
 
 const COLS = `l.requested_at, (l.status = 'requested' AND l.requested_at < now() - make_interval(mins => ${REQUEST_OVERDUE_MIN})) AS overdue, l.id, l.return_id, l.order_id, l.tracking_number, l.carrier, l.cost, l.source, l.status, l.problem, l.created_at, l.matched_at,
-  l.uploaded_at, l.uploaded_via, (l.pdf_bytes IS NOT NULL) AS has_pdf, (l.png_bytes IS NOT NULL) AS has_png, (l.qr_bytes IS NOT NULL) AS has_qr,
+  l.uploaded_at, l.uploaded_via, (l.pdf_bytes IS NOT NULL) AS has_pdf, (l.png_bytes IS NOT NULL) AS has_png, (l.qr_bytes IS NOT NULL) AS has_qr, l.qr_attached_at, l.cd_reference,
   CASE WHEN l.png_bytes IS NOT NULL AND l.token_expires_at > now() THEN l.public_token END AS public_token,
   r.status AS return_status, r.sku, k.case_ref, u.name AS uploaded_by_name,
   l.tracking_checked_at, l.tracking_note, l.first_scan_at, l.amazon_closed_at, l.amazon_closed_via`
@@ -25,7 +26,7 @@ const FROM = `FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id LEF
 returnLabelsApi.get('/', async (c) => {
   const view = c.req.query('view') || 'todo'
   const where = view === 'countdown' ? COUNTDOWN_WHERE : view === 'uploaded' ? `l.status = 'uploaded' AND l.uploaded_at > now() - interval '30 days'`
-    : view === 'all' ? `l.status <> 'void'` : `l.status IN ('requested','new','ready','unmatched')`
+    : view === 'all' ? `l.status <> 'void'` : `l.status IN ('requested','creating','failed','new','ready','unmatched')`
   const sql = getDb(c.env)
   try {
     await settleSentLabels(sql)
@@ -41,7 +42,8 @@ returnLabelsApi.get('/summary', async (c) => {
   try {
     await settleSentLabels(sql)
     const [r] = await sql`SELECT COUNT(*) FILTER (WHERE status = 'requested')::int AS requested, COUNT(*) FILTER (WHERE status = 'new')::int AS new, COUNT(*) FILTER (WHERE status = 'ready')::int AS ready,
-                                 COUNT(*) FILTER (WHERE status = 'unmatched')::int AS unmatched FROM return_labels`
+                                 COUNT(*) FILTER (WHERE status = 'unmatched')::int AS unmatched,
+                                 COUNT(*) FILTER (WHERE status = 'failed')::int AS failed FROM return_labels`
     const open = await sql.unsafe(`SELECT l.uploaded_at FROM return_labels l LEFT JOIN returns r ON r.id = l.return_id WHERE ${COUNTDOWN_WHERE}`).catch(() => [] as any[])
     r.waiting_scan = open.length
     r.close_due = open.filter((x: any) => countdown(new Date(x.uploaded_at)).due).length
@@ -68,59 +70,60 @@ returnLabelsApi.post('/request', async (c) => {
   finally { await sql.end() }
 })
 
-// GET /api/return-labels/clickdrop/status — is the Click & Drop key set, and does Royal Mail accept it? (lists services: free, makes nothing)
-returnLabelsApi.get('/clickdrop/status', async (c) => {
-  const env = c.env as CdEnv
-  if (!cdConfigured(env)) return c.json({ configured: false })
-  try {
-    const services = await cdReturnServices(env)
-    return c.json({ configured: true, ok: true, services, tracked_returns_48: services.some((s) => s.serviceName.toLowerCase() === CD_SERVICE_NAME.toLowerCase()) })
-  } catch (e: any) { return c.json({ configured: true, ok: false, error: e?.message ?? 'Click & Drop did not answer' }) }
-})
-
-// POST /api/return-labels/clickdrop {order_id, first_name, last_name, address_line1, address_line2?, address_line3?, city, county?, postcode, case_id?, replace?}
-// Makes the Tracked Returns 48 label with Click & Drop (no Royal Mail portal, no email wait), stores label + QR code, and fills
-// Return tracking. Royal Mail charges only when the label is scanned. A second label for the same order needs replace: true.
-returnLabelsApi.post('/clickdrop', async (c) => {
-  const b = (await c.req.json().catch(() => ({}))) as any
-  const order = String(b.order_id ?? '').trim()
-  if (!ORDER.test(order)) return c.json({ error: 'Order number must look like 123-1234567-1234567' }, 422)
-  const cleaned = cleanCustomerAddress(b)
-  if ('error' in cleaned) return c.json({ error: cleaned.error }, 422)
-  const env = c.env as CdEnv
-  if (!cdConfigured(env)) return c.json({ error: 'Click & Drop is not set up yet: add the CLICK_AND_DROP_API_KEY secret to the replyiq Worker in Cloudflare' }, 503)
-  const caseId = Number.isInteger(b.case_id) ? Number(b.case_id) : null
-  const userId = c.get('user').id
+// GET /api/return-labels/clickdrop/status — is the key set, does Royal Mail accept it, is Tracked Returns 48 there? Read-only
+// (GET /returns/services makes nothing); the Tracked Returns 48 code is kept so making a label is a single call.
+const cdMissing = (e: any) => /clickdrop_calls|cd_reference|return_labels_status_check/.test(String(e?.message))
+const needCd = (c: any) => c.json({ error: 'Run db/migrations/0038_click_and_drop_rules.sql in Supabase first.' }, 503)
+// GET /api/return-labels/clickdrop/config — key set? saved service code? paused? (no call to Royal Mail; used by the forms)
+returnLabelsApi.get('/clickdrop/config', async (c) => {
   const sql = getDb(c.env)
   try {
-    if (caseId) {
-      const [k] = await sql`SELECT order_id FROM cases WHERE id = ${caseId}`
-      if (!k) return c.json({ error: 'Case not found' }, 404)
-      if (k.order_id !== order) return c.json({ error: `This case is for order ${k.order_id ?? '(none)'}, not ${order}` }, 422)
-    }
-    // Refuse a second label before anything is made at Royal Mail; old labels are only voided once the new one exists.
-    const live = await sql`SELECT status, tracking_number FROM return_labels WHERE order_id = ${order} AND status <> 'void' ORDER BY id DESC`
-    if (live.length && b.replace !== true) {
-      const l = live[0]
-      return c.json({ error: l.status === 'requested' ? `A label for ${order} is already requested` : `Order ${order} already has label ${l.tracking_number} (${l.status === 'uploaded' ? 'saved on Amazon' : l.status})`, can_replace: true }, 409)
-    }
-    let made
-    try { made = await cdCreateReturn(env, cleaned.address, order) }
-    catch (e: any) { if (e instanceof ClickDropError) return c.json({ error: e.message }, e.status as any); throw e }
-    const req = await requestLabel(sql, order, userId, { replace: b.replace === true, caseId })
-    const pdf = made.label?.mime === 'application/pdf' ? Buffer.from(made.label.bytes) : null
-    const png = made.label?.mime === 'image/png' ? Buffer.from(made.label.bytes) : null
-    const [row] = await sql`INSERT INTO return_labels (order_id, tracking_number, source, status, pdf_bytes, png_bytes, qr_bytes, qr_mime, rm_item_id, created_by)
-                            VALUES (${order}, ${made.tracking}, 'clickdrop', 'new', ${pdf}, ${png}, ${made.qr ? Buffer.from(made.qr.bytes) : null}, ${made.qr?.mime ?? null}, ${made.uniqueItemId}, ${userId})
-                            RETURNING id`
-    // A PNG label is matched now; a PDF label is matched by the Return labels screen once it has made the PNG Amazon needs.
-    const match = png ? await matchLabel(sql, row.id, order, null) : null
-    // (With a PDF label the request row stays until the match, which moves its time and any reply attachment onto the label.)
-    return c.json({
-      id: row.id, tracking: made.tracking, service: made.serviceCode, label: made.label?.mime ?? null, qr: Boolean(made.qr),
-      status: match?.status ?? 'new', problem: match?.problem ?? null, warning: req.warning, replaced: req.replaced,
-    }, 201)
-  } catch (e) { if (missing(e)) return needMigration(c); throw e } finally { await sql.end() }
+    const p = await pausedUntil(sql)
+    return c.json({ configured: cdConfigured(c.env as CdEnv), service_code: await savedServiceCode(sql), paused_until: p?.toISOString() ?? null })
+  } finally { await sql.end() }
+})
+
+returnLabelsApi.get('/clickdrop/status', async (c) => {
+  const sql = getDb(c.env)
+  try {
+    const s: any = await checkService(c.env as CdEnv, sql, c.get('user')?.id ?? null)
+    const p = await pausedUntil(sql)
+    return c.json({ ...s, paused_until: p?.toISOString() ?? null })
+  } catch (e) { if (cdMissing(e)) return needCd(c); throw e } finally { await sql.end() }
+})
+
+// POST /api/return-labels/clickdrop {order_id, first_name, last_name, address_line1, address_line2?, address_line3?, city, county?, postcode,
+//   case_id?, replace?, retry_failed?, attach_qr?}
+// Makes the Tracked Returns 48 label with Click & Drop. Only for a return in "Label needed" or from a case (Return label).
+// One call to Royal Mail; reference RET-<case>; duplicate lock; shared pause after 429 / Royal Mail down; never retried blind.
+// See src/returns/clickdropLabels.ts.
+returnLabelsApi.post('/clickdrop', async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  const sql = getDb(c.env)
+  try {
+    const r = await makeClickDropLabel(c.env as CdEnv, sql, { orderId: b.order_id, caseId: Number.isInteger(b.case_id) ? Number(b.case_id) : null, body: b,
+      replace: b.replace === true, retryFailed: b.retry_failed === true, attachQr: b.attach_qr === true, userId: c.get('user').id })
+    return c.json(r, 201)
+  } catch (e: any) {
+    if (missing(e)) return needMigration(c)
+    if (cdMissing(e)) return needCd(c)
+    if (e?.status) return c.json({ error: e.message, code: e.code ?? null, id: e.id ?? null, can_replace: e.can_replace ?? false, retry_at: e.retry_at ?? null }, e.status)
+    throw e
+  } finally { await sql.end() }
+})
+
+// POST /api/return-labels/:id/attach-qr {case_id} — put the label's QR code on the case's reply (customer with no printer).
+returnLabelsApi.post('/:id{[0-9]+}/attach-qr', async (c) => {
+  const b = (await c.req.json().catch(() => ({}))) as any
+  if (!Number.isInteger(b.case_id)) return c.json({ error: 'case_id is required' }, 422)
+  const sql = getDb(c.env)
+  try {
+    const [l] = await sql`SELECT l.order_id, k.order_id AS case_order FROM return_labels l, cases k WHERE l.id = ${Number(c.req.param('id'))} AND k.id = ${b.case_id}`
+    if (!l) return c.json({ error: 'Label or case not found' }, 404)
+    if (l.order_id && l.case_order && l.order_id !== l.case_order) return c.json({ error: `That label is for order ${l.order_id}, this case is ${l.case_order}` }, 422)
+    const r = await attachQrToCase(sql, Number(c.req.param('id')), b.case_id, c.get('user').id)
+    return r.ok ? c.json({ ok: true }) : c.json({ error: r.error }, 422)
+  } catch (e) { if (cdMissing(e)) return needCd(c); throw e } finally { await sql.end() }
 })
 
 // GET /api/return-labels/:id/qr — the QR code a customer shows at a Post Office to have the label printed (staff only)

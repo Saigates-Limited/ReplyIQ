@@ -533,6 +533,12 @@ window.RiqReturns = function (h) {
   }
   async function processNew(rows, onDone) {
     let n = 0
+    for (const r of rows.filter((x) => x.source === 'clickdrop' && x.has_pdf && !x.has_png && x.order_id && ['ready', 'attached', 'unmatched'].includes(x.status))) {
+      try {
+        const { png } = await readLabelPdf(await (await fetch(`/api/return-labels/${r.id}/pdf`)).arrayBuffer())
+        await axios.post(`/api/return-labels/${r.id}/match`, { order_id: r.order_id, png }); n++
+      } catch (e) { toast(`${r.tracking_number}: ${e.response?.data?.error || e.message}`, 'err') }
+    }
     for (const r of rows.filter((x) => x.status === 'new' && x.has_pdf)) {
       try {
         const buf = await (await fetch(`/api/return-labels/${r.id}/pdf`)).arrayBuffer()
@@ -557,7 +563,7 @@ window.RiqReturns = function (h) {
     return { stored: mail.stored, processed: n }
   }
 
-  const LSTATUS = { requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'], attached: ['Sent with the reply (no Amazon return)', 'bg-emerald-100 text-emerald-800'] }
+  const LSTATUS = { creating: ['Making label with Royal Mail…', 'bg-violet-100 text-violet-800'], failed: ['Check Click & Drop', 'bg-red-100 text-red-800'], requested: ['Label requested — waiting for email', 'bg-violet-100 text-violet-800'], new: ['Reading label…', 'bg-slate-100 text-slate-700'], ready: ['Ready for Amazon', 'bg-sky-100 text-sky-800'], unmatched: ['Needs a match', 'bg-amber-100 text-amber-800'], uploaded: ['Saved on Amazon', 'bg-emerald-100 text-emerald-800'], attached: ['Sent with the reply (no Amazon return)', 'bg-emerald-100 text-emerald-800'] }
   const LVIEWS = [['todo', 'To do'], ['countdown', '14-day tracking'], ['uploaded', 'Saved on Amazon (30 days)'], ['all', 'All']]
   let lview = 'todo'
   const fmtDay = (ymd) => new Date(ymd + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
@@ -571,7 +577,7 @@ window.RiqReturns = function (h) {
   }
   // Make label (Click & Drop): the Tracked Returns 48 label is made at once from the customer's address (Amazon return page →
   // Delivery Address). Royal Mail charges only when it is scanned. Label + QR code are stored; Return tracking is filled.
-  function clickDropModal(done) {
+  function clickDropModal(done, opts = {}) {
     const m = document.createElement('div'); m.className = 'fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50'
     const f = (k, label, extra = '') => `<label class="text-sm block">${label}<input data-f="${k}" class="field-input" ${extra}></label>`
     m.innerHTML = `<div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-5">
@@ -579,16 +585,21 @@ window.RiqReturns = function (h) {
       <p class="text-xs text-slate-500 mb-3">Royal Mail Tracked Returns 48 from the customer to Saisales.co.uk, made straight away (no portal, no email). Copy the name and address from the Amazon return (Delivery Address). Royal Mail charges only when the label is scanned. Check the order is under 30 days old, or flag it first.</p>
       <div id="cd-status" class="text-xs mb-3 text-slate-500"><i class="fas fa-spinner fa-spin mr-1"></i>Checking Click &amp; Drop…</div>
       <div class="grid grid-cols-2 gap-2">
-        <div class="col-span-2">${f('order_id', 'Amazon order number', 'placeholder="204-4119044-0651506" class="field-input font-mono"')}</div>
+        <div class="col-span-2">${f('order_id', 'Amazon order number', `placeholder="204-4119044-0651506" class="field-input font-mono" ${opts.order ? `value="${esc(opts.order)}" readonly` : ''}`)}</div>
         ${f('first_name', 'First name')}${f('last_name', 'Last name')}
         <div class="col-span-2">${f('address_line1', 'Address line 1 (house number and street, or house name)')}</div>
         <div class="col-span-2">${f('address_line2', 'Address line 2 (optional)')}</div>
         ${f('city', 'Town')}${f('postcode', 'Postcode', 'class="field-input uppercase"')}
       </div>
+      ${opts.caseId ? `<label class="flex items-start gap-2 text-sm mt-3"><input data-qr type="checkbox" class="mt-1"><span>Also attach the <b>QR code</b> to the reply: the customer can show it at a Post Office instead of printing the label.</span></label>` : ''}
+      <p class="text-[11px] text-slate-500 mt-2">Only for a return in <b>Label needed</b>, or from Return label on a case. Reference on the label: RET- and the case number.</p>
       <div class="mt-4 flex justify-end gap-2"><button data-cancel class="px-4 py-2 rounded-md border border-slate-300 text-sm">Cancel</button><button data-save class="px-4 py-2 rounded-md bg-red-700 text-white text-sm font-medium"><i class="fas fa-bolt mr-1"></i>Make label</button></div></div>`
     document.body.appendChild(m)
     m.querySelector('[data-cancel]').onclick = () => m.remove()
-    axios.get('/api/return-labels/clickdrop/status').then(({ data: s }) => {
+    // Saved Tracked Returns 48 code → no call to Royal Mail just to open the form; otherwise check once (read-only).
+    axios.get('/api/return-labels/clickdrop/config').then(({ data: k }) => k.configured && k.service_code
+      ? { data: { configured: true, ok: !k.paused_until, tracked_returns_48: true, error: k.paused_until ? `Royal Mail asked us to wait until ${new Date(k.paused_until).toLocaleTimeString('en-GB')}` : null } }
+      : axios.get('/api/return-labels/clickdrop/status')).then(({ data: s }) => {
       const el = m.querySelector('#cd-status')
       el.innerHTML = !s.configured ? '<span class="text-red-700"><i class="fas fa-circle-xmark mr-1"></i>Not set up yet: the CLICK_AND_DROP_API_KEY secret is missing in Cloudflare.</span>'
         : !s.ok ? `<span class="text-red-700"><i class="fas fa-circle-xmark mr-1"></i>${esc(s.error)}</span>`
@@ -598,18 +609,26 @@ window.RiqReturns = function (h) {
     const btn = m.querySelector('[data-save]')
     btn.onclick = async () => {
       const body = {}; m.querySelectorAll('[data-f]').forEach((i) => (body[i.dataset.f] = i.value.trim()))
-      const send = (replace) => axios.post('/api/return-labels/clickdrop', { ...body, replace })
-      btn.disabled = true
+      if (opts.caseId) body.case_id = opts.caseId
+      body.attach_qr = !!m.querySelector('[data-qr]')?.checked
+      const send = (flags = {}) => axios.post('/api/return-labels/clickdrop', { ...body, ...flags })
+      btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Making label…'
+      const reset = () => { btn.disabled = false; btn.innerHTML = '<i class="fas fa-bolt mr-1"></i>Make label' }
       try {
         let r
-        try { ({ data: r } = await send(false)) } catch (e) {
-          if (!e.response?.data?.can_replace) throw e
-          if (!confirm(`${e.response.data.error}.\n\nMake a replacement label? The old one is voided in ReplyIQ (Royal Mail only charges for labels that are scanned).`)) { btn.disabled = false; return }
-          ;({ data: r } = await send(true))
+        try { ({ data: r } = await send(opts.replace ? { replace: true } : {})) } catch (e) {
+          const d = e.response?.data || {}
+          if (d.can_replace) {
+            if (!confirm(`${d.error}.\n\nMake a replacement label? The old one is voided in ReplyIQ once the new one exists (Royal Mail only charges for labels that are scanned).`)) return reset()
+            ;({ data: r } = await send({ replace: true }))
+          } else if (d.code === 'check_failed' && d.id && /no clear answer/.test(d.error || '')) {
+            if (!confirm(`${d.error}\n\nI have checked Click & Drop and there is no label for this return: make it now?`)) return reset()
+            ;({ data: r } = await send({ retry_failed: true }))
+          } else throw e
         }
         m.remove()
-        toast(`Label ${r.tracking} made${r.warning ? ' — ' + r.warning : ''}`, r.warning ? 'err' : 'ok'); done()
-      } catch (e) { err(e); btn.disabled = false }
+        toast(`Label ${r.tracking} made (${r.reference})${r.warning ? ' — ' + r.warning : ''}${r.problem ? ' — ' + r.problem : ''}`, r.warning || r.problem ? 'err' : 'ok'); done(r)
+      } catch (e) { err(e); reset() }
     }
   }
 
@@ -639,7 +658,7 @@ window.RiqReturns = function (h) {
             <th class="px-4 py-3">Label received</th><th class="px-4 py-3">Order</th><th class="px-4 py-3">Tracking</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 text-right">Actions</th>
           </tr></thead><tbody>${rows.length ? rows.map((r) => { const [st, cls] = LSTATUS[r.status] || [r.status, '']; return `
             <tr class="border-b border-slate-100">
-              <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : r.source === 'clickdrop' ? 'made with Click &amp; Drop' : 'uploaded'}</div></td>
+              <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : r.source === 'clickdrop' ? `made with Click &amp; Drop${r.cd_reference ? ' · ' + esc(r.cd_reference) : ''}` : 'uploaded'}</div></td>
               <td class="px-4 py-3">${r.order_id ? (r.return_id ? `<a href="/returns/${r.return_id}" data-link class="font-mono text-xs text-sky-700">${esc(r.order_id)}</a>` : `<span class="font-mono text-xs">${esc(r.order_id)}</span>`) : '<span class="text-slate-400 text-xs">—</span>'}<div class="text-xs text-slate-500">${esc(r.case_ref || '')} ${esc(r.sku || '')}</div></td>
               <td class="px-4 py-3 font-mono text-xs">${r.tracking_number ? `${esc(r.tracking_number)} <button class="text-slate-400 hover:text-slate-700" data-copy="${esc(r.tracking_number)}" title="Copy"><i class="far fa-copy"></i></button>` : '<span class="text-slate-400">—</span>'}</td>
               <td class="px-4 py-3">${pill(st, cls)}${r.overdue ? `<div class="text-[11px] text-red-700 font-semibold mt-1">No Royal Mail email after 15 min — check the label was created with saigateslimited@gmail.com, then Check mail now (or upload the PDF)</div>` : ''}${r.problem ? `<div class="text-[11px] text-amber-800 mt-1">${esc(r.problem)}</div>` : ''}${countdownLine(r)}${r.uploaded_at ? `<div class="text-[11px] text-emerald-700 mt-1">${fmtDateTime(r.uploaded_at)} · ${esc(r.uploaded_by_name || '')}${r.uploaded_via === 'claude_browser' ? ' (Claude)' : ''}</div>` : ''}</td>
@@ -725,7 +744,7 @@ window.RiqReturns = function (h) {
       } catch (e) { err(e) } finally { fileIn.value = '' }
     }
     // Read any new labels now (order number + PNG), then refresh once.
-    if (rows.some((r) => r.status === 'new' && r.has_pdf)) processNew(rows, reload)
+    if (rows.some((r) => (r.status === 'new' && r.has_pdf) || (r.source === 'clickdrop' && r.has_pdf && !r.has_png && ['ready', 'attached', 'unmatched'].includes(r.status)))) processNew(rows, reload)
   }
 
   // ───────── Dashboard strip (needs-attention lines) ─────────
@@ -740,5 +759,11 @@ window.RiqReturns = function (h) {
     } catch { return [] }
   }
 
-  return { collectLabels, renderDesk, renderReturn, renderNotices, renderRefunds, renderLabels, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
+  // Is Click & Drop set up? (cheap: no call to Royal Mail). Used by the case's Return label panel.
+  let cdConfig = null
+  async function clickDropReady(force) {
+    if (!cdConfig || force) { try { cdConfig = (await axios.get('/api/return-labels/clickdrop/config')).data } catch { cdConfig = { configured: false } } }
+    return !!cdConfig.configured
+  }
+  return { collectLabels, clickDropModal, clickDropReady, renderDesk, renderReturn, renderNotices, renderRefunds, renderLabels, renderImport, renderReports, newReturnModal, mountCasePanel, dashboardLines, tabs, counts, STATUS_CLS, pill, money, ymd, opt, lbl, get L() { return L }, set L(v) { L = v } }
 }
