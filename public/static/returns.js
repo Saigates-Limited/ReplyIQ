@@ -536,7 +536,10 @@ window.RiqReturns = function (h) {
     for (const r of rows.filter((x) => x.status === 'new' && x.has_pdf)) {
       try {
         const buf = await (await fetch(`/api/return-labels/${r.id}/pdf`)).arrayBuffer()
-        const { order, png } = await readLabelPdf(buf)
+        const read = await readLabelPdf(buf)
+        // Click & Drop labels already carry their order; an emailed label is matched by the order number printed on it.
+        if (r.order_id && read.order && read.order !== r.order_id) { toast(`${r.tracking_number}: label shows order ${read.order}, not ${r.order_id} — use Match`, 'err'); continue }
+        const order = r.order_id || read.order, png = read.png
         if (!order) { toast(`${r.tracking_number}: no order number found on the label — use Match`, 'err'); continue }
         await axios.post(`/api/return-labels/${r.id}/match`, { order_id: order, png }); n++
       } catch (e) { toast(`${r.tracking_number}: ${e.response?.data?.error || e.message}`, 'err') }
@@ -566,6 +569,50 @@ window.RiqReturns = function (h) {
     return c.due ? `<div class="text-[11px] text-red-700 font-semibold mt-1">Day ${c.day} — no scan: close the return on Amazon${checked}</div>`
       : `<div class="text-[11px] text-slate-500 mt-1">Day ${c.day} of 14 · close on ${fmtDay(c.closeOn)} if no tracking update${checked}</div>`
   }
+  // Make label (Click & Drop): the Tracked Returns 48 label is made at once from the customer's address (Amazon return page →
+  // Delivery Address). Royal Mail charges only when it is scanned. Label + QR code are stored; Return tracking is filled.
+  function clickDropModal(done) {
+    const m = document.createElement('div'); m.className = 'fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50'
+    const f = (k, label, extra = '') => `<label class="text-sm block">${label}<input data-f="${k}" class="field-input" ${extra}></label>`
+    m.innerHTML = `<div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-5">
+      <h3 class="font-bold text-lg mb-1"><i class="fas fa-bolt mr-2 text-red-600"></i>Make label with Click &amp; Drop</h3>
+      <p class="text-xs text-slate-500 mb-3">Royal Mail Tracked Returns 48 from the customer to Saisales.co.uk, made straight away (no portal, no email). Copy the name and address from the Amazon return (Delivery Address). Royal Mail charges only when the label is scanned. Check the order is under 30 days old, or flag it first.</p>
+      <div id="cd-status" class="text-xs mb-3 text-slate-500"><i class="fas fa-spinner fa-spin mr-1"></i>Checking Click &amp; Drop…</div>
+      <div class="grid grid-cols-2 gap-2">
+        <div class="col-span-2">${f('order_id', 'Amazon order number', 'placeholder="204-4119044-0651506" class="field-input font-mono"')}</div>
+        ${f('first_name', 'First name')}${f('last_name', 'Last name')}
+        <div class="col-span-2">${f('address_line1', 'Address line 1 (house number and street, or house name)')}</div>
+        <div class="col-span-2">${f('address_line2', 'Address line 2 (optional)')}</div>
+        ${f('city', 'Town')}${f('postcode', 'Postcode', 'class="field-input uppercase"')}
+      </div>
+      <div class="mt-4 flex justify-end gap-2"><button data-cancel class="px-4 py-2 rounded-md border border-slate-300 text-sm">Cancel</button><button data-save class="px-4 py-2 rounded-md bg-red-700 text-white text-sm font-medium"><i class="fas fa-bolt mr-1"></i>Make label</button></div></div>`
+    document.body.appendChild(m)
+    m.querySelector('[data-cancel]').onclick = () => m.remove()
+    axios.get('/api/return-labels/clickdrop/status').then(({ data: s }) => {
+      const el = m.querySelector('#cd-status')
+      el.innerHTML = !s.configured ? '<span class="text-red-700"><i class="fas fa-circle-xmark mr-1"></i>Not set up yet: the CLICK_AND_DROP_API_KEY secret is missing in Cloudflare.</span>'
+        : !s.ok ? `<span class="text-red-700"><i class="fas fa-circle-xmark mr-1"></i>${esc(s.error)}</span>`
+        : s.tracked_returns_48 ? '<span class="text-emerald-700"><i class="fas fa-circle-check mr-1"></i>Click &amp; Drop connected · Tracked Returns 48 available</span>'
+        : `<span class="text-amber-800"><i class="fas fa-triangle-exclamation mr-1"></i>Connected, but Tracked Returns 48 is not listed (${esc((s.services || []).map((x) => x.serviceName).join(', ') || 'no return services')})</span>`
+    }).catch(() => {})
+    const btn = m.querySelector('[data-save]')
+    btn.onclick = async () => {
+      const body = {}; m.querySelectorAll('[data-f]').forEach((i) => (body[i.dataset.f] = i.value.trim()))
+      const send = (replace) => axios.post('/api/return-labels/clickdrop', { ...body, replace })
+      btn.disabled = true
+      try {
+        let r
+        try { ({ data: r } = await send(false)) } catch (e) {
+          if (!e.response?.data?.can_replace) throw e
+          if (!confirm(`${e.response.data.error}.\n\nMake a replacement label? The old one is voided in ReplyIQ (Royal Mail only charges for labels that are scanned).`)) { btn.disabled = false; return }
+          ;({ data: r } = await send(true))
+        }
+        m.remove()
+        toast(`Label ${r.tracking} made${r.warning ? ' — ' + r.warning : ''}`, r.warning ? 'err' : 'ok'); done()
+      } catch (e) { err(e); btn.disabled = false }
+    }
+  }
+
   async function renderLabels() {
     app.innerHTML = `<p class="text-slate-500"><i class="fas fa-spinner fa-spin mr-2"></i>Loading return labels…</p>`
     let data, c
@@ -575,8 +622,9 @@ window.RiqReturns = function (h) {
       <section id="return-labels">
         <div class="flex flex-wrap items-end justify-between gap-4 mb-2">
           <div><h1 class="text-2xl font-bold"><i class="fas fa-tag mr-2 text-slate-400"></i>Returns</h1>
-            <p class="text-sm text-slate-500">Royal Mail Tracked Returns labels, one return at a time: <b>1</b> Request label (order number) → <b>2</b> make it on the Royal Mail returns portal (email saigateslimited@gmail.com) → <b>3</b> Check mail now → <b>4</b> ReplyIQ reads the label and fills <b>Return tracking</b> → <b>5</b> upload it on the Amazon return (Royal Mail, £4.00) → <b>6</b> Saved on Amazon.</p></div>
+            <p class="text-sm text-slate-500">Royal Mail Tracked Returns labels, one return at a time: <b>Make label (Click &amp; Drop)</b> does steps 1–3 in one go. Otherwise: <b>1</b> Request label (order number) → <b>2</b> make it on the Royal Mail returns portal (email saigateslimited@gmail.com) → <b>3</b> Check mail now → <b>4</b> ReplyIQ reads the label and fills <b>Return tracking</b> → <b>5</b> upload it on the Amazon return (Royal Mail, £4.00) → <b>6</b> Saved on Amazon.</p></div>
           <div class="flex flex-wrap gap-2">
+            <button id="rl-cd" class="px-3 py-1.5 rounded-md bg-red-700 text-white text-sm" title="Makes the Tracked Returns 48 label straight away with Royal Mail Click & Drop: no portal, no email wait"><i class="fas fa-bolt mr-1"></i>Make label (Click &amp; Drop)</button>
             <button id="rl-req" class="px-3 py-1.5 rounded-md bg-violet-700 text-white text-sm"><i class="fas fa-plus mr-1"></i>Request label</button>
             <button id="rl-mail" class="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-sm"><i class="fas fa-envelope mr-1"></i>Check mail now</button>
             <button id="rl-upload" class="px-3 py-1.5 rounded-md bg-slate-900 text-white text-sm"><i class="fas fa-upload mr-1"></i>Upload label file</button>
@@ -591,13 +639,14 @@ window.RiqReturns = function (h) {
             <th class="px-4 py-3">Label received</th><th class="px-4 py-3">Order</th><th class="px-4 py-3">Tracking</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 text-right">Actions</th>
           </tr></thead><tbody>${rows.length ? rows.map((r) => { const [st, cls] = LSTATUS[r.status] || [r.status, '']; return `
             <tr class="border-b border-slate-100">
-              <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : 'uploaded'}</div></td>
+              <td class="px-4 py-3 text-xs">${fmtDateTime(r.status === 'requested' ? r.requested_at : r.created_at)}<div class="text-slate-400">${r.status === 'requested' ? 'requested' : r.source === 'email' ? 'from Royal Mail email' : r.source === 'clickdrop' ? 'made with Click &amp; Drop' : 'uploaded'}</div></td>
               <td class="px-4 py-3">${r.order_id ? (r.return_id ? `<a href="/returns/${r.return_id}" data-link class="font-mono text-xs text-sky-700">${esc(r.order_id)}</a>` : `<span class="font-mono text-xs">${esc(r.order_id)}</span>`) : '<span class="text-slate-400 text-xs">—</span>'}<div class="text-xs text-slate-500">${esc(r.case_ref || '')} ${esc(r.sku || '')}</div></td>
               <td class="px-4 py-3 font-mono text-xs">${r.tracking_number ? `${esc(r.tracking_number)} <button class="text-slate-400 hover:text-slate-700" data-copy="${esc(r.tracking_number)}" title="Copy"><i class="far fa-copy"></i></button>` : '<span class="text-slate-400">—</span>'}</td>
               <td class="px-4 py-3">${pill(st, cls)}${r.overdue ? `<div class="text-[11px] text-red-700 font-semibold mt-1">No Royal Mail email after 15 min — check the label was created with saigateslimited@gmail.com, then Check mail now (or upload the PDF)</div>` : ''}${r.problem ? `<div class="text-[11px] text-amber-800 mt-1">${esc(r.problem)}</div>` : ''}${countdownLine(r)}${r.uploaded_at ? `<div class="text-[11px] text-emerald-700 mt-1">${fmtDateTime(r.uploaded_at)} · ${esc(r.uploaded_by_name || '')}${r.uploaded_via === 'claude_browser' ? ' (Claude)' : ''}</div>` : ''}</td>
               <td class="px-4 py-3 text-right whitespace-nowrap text-xs">
                 ${r.has_png ? `<a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/png" download="${esc((r.order_id || 'label') + '_' + r.tracking_number)}.png"><i class="fas fa-image mr-1"></i>PNG</a>` : ''}
                 ${r.has_pdf ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/pdf" target="_blank" rel="noopener"><i class="fas fa-file-pdf mr-1"></i>PDF</a>` : ''}
+                ${r.has_qr ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" href="/api/return-labels/${r.id}/qr" target="_blank" rel="noopener" title="For a customer with no printer: they show this QR code at a Post Office or Royal Mail Customer Service Point"><i class="fas fa-qrcode mr-1"></i>QR</a>` : ''}
                 ${['new', 'unmatched'].includes(r.status) ? ` <button class="px-2 py-1 rounded border border-amber-400 text-amber-800" data-match="${r.id}" data-trk="${esc(r.tracking_number)}">Match</button>` : ''}
                 ${r.status === 'ready' ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" target="_blank" rel="noopener" href="https://sellercentral.amazon.co.uk/manage/returns/mfn?~return_status=PendingLabel"><i class="fas fa-up-right-from-square mr-1"></i>Amazon</a> <button class="px-2 py-1 rounded bg-emerald-700 text-white" data-up="${r.id}">Saved on Amazon</button>` : ''}
                 ${r.countdown && r.status === 'uploaded' && !r.first_scan_at && !r.amazon_closed_at ? ` <a class="px-2 py-1 rounded border border-slate-300 inline-block" target="_blank" rel="noopener" href="https://www.royalmail.com/track-your-item#/tracking-results/${encodeURIComponent(r.tracking_number)}"><i class="fas fa-truck mr-1"></i>Tracking</a> <button class="px-2 py-1 rounded border border-emerald-400 text-emerald-800" data-trk-res="moving" data-id="${r.id}" title="The tracking page shows the parcel scanned or moving">Moving</button> <button class="px-2 py-1 rounded border border-slate-300" data-trk-res="no_update" data-id="${r.id}">No update</button>${r.countdown.due ? ` <button class="px-2 py-1 rounded bg-red-700 text-white" data-closed="${r.id}">Closed on Amazon</button>` : ''}` : ''}
@@ -633,6 +682,7 @@ window.RiqReturns = function (h) {
       try { await axios.post(`/api/return-labels/${b.dataset.closed}/closed-on-amazon`, { via: 'staff' }); toast('Recorded as closed on Amazon'); reload() } catch (e) { err(e) }
     }))
     app.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => { if (!confirm('Cancel this label request? Only do this if no label was made on the Royal Mail portal.')) return; try { await axios.post(`/api/return-labels/${b.dataset.cancel}/cancel`); reload() } catch (e) { err(e) } }))
+    document.getElementById('rl-cd').onclick = () => clickDropModal(reload)
     document.getElementById('rl-req').onclick = async () => {
       const order = (prompt('Amazon order number for the return (e.g. 204-4119044-0651506):') || '').trim()
       if (!order) return

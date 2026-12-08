@@ -1,0 +1,145 @@
+// Royal Mail Click & Drop API: Tracked Returns labels made straight from ReplyIQ (migration 0036).
+// One call, POST /returns, gives the tracking number, the label and the QR code (for customers without a printer).
+// The API key is the Worker secret CLICK_AND_DROP_API_KEY (the existing "Saigates Limited - API" integration in Click & Drop;
+// one integration per account, so it is shared with other systems: never regenerate it from here).
+// Royal Mail charges a Tracked Returns label only when it is scanned, as with the returns portal.
+// Nothing here is sent to OpenAI.
+import type { Bindings } from '../db'
+
+export const CD_BASE = 'https://api.parcel.royalmail.com/api/v1'
+export const CD_SERVICE_NAME = 'Tracked Returns 48'
+export const CD_SERVICE_CODE = 'TSS' // Tracked Returns 48 (Click & Drop shows "TSS Tracked Returns 48 (01/584486SS)")
+
+/** Where every return goes: the Saisales.co.uk returns address (same as on the Royal Mail returns portal labels). */
+export const RETURN_ADDRESS = {
+  firstName: 'Returns', lastName: 'Department', companyName: 'Saisales.co.uk',
+  addressLine1: '98 High Street', addressLine2: 'Wednesfield', city: 'Wolverhampton', postcode: 'WV11 1SZ',
+  country: 'United Kingdom', countryIsoCode: 'GBR',
+}
+
+export type CdEnv = Bindings & { CLICK_AND_DROP_API_KEY?: string }
+export const cdConfigured = (env: CdEnv) => Boolean(env.CLICK_AND_DROP_API_KEY?.trim())
+
+export class ClickDropError extends Error {
+  constructor(message: string, public status: number) { super(message) }
+}
+
+async function cdFetch(env: CdEnv, path: string, init: RequestInit = {}) {
+  const key = env.CLICK_AND_DROP_API_KEY?.trim()
+  if (!key) throw new ClickDropError('Click & Drop is not set up yet: add the CLICK_AND_DROP_API_KEY secret to the replyiq Worker in Cloudflare', 503)
+  const res = await fetch(CD_BASE + path, { ...init, headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json', ...(init.headers || {}) } })
+  const text = await res.text()
+  let body: any = null
+  try { body = text ? JSON.parse(text) : null } catch { body = text }
+  if (!res.ok) {
+    const msg = res.status === 401 ? 'Click & Drop refused the API key (401). Check the CLICK_AND_DROP_API_KEY secret.'
+      : res.status === 403 ? 'Click & Drop says this account may not use this call (403). Returns labels need an Online Business Account.'
+      : `Click & Drop error ${res.status}: ${cdErrorText(body)}`
+    throw new ClickDropError(msg, res.status === 401 || res.status === 403 ? 502 : res.status >= 500 ? 502 : 422)
+  }
+  return body
+}
+
+/** Royal Mail error bodies vary: pull out something readable, never the request (it holds the customer's address). */
+export function cdErrorText(body: any): string {
+  if (!body) return 'no details'
+  if (typeof body === 'string') return body.slice(0, 300)
+  const parts: string[] = []
+  const walk = (v: any) => {
+    if (!v || parts.length > 5) return
+    if (typeof v === 'string') { parts.push(v); return }
+    if (Array.isArray(v)) { v.forEach(walk); return }
+    for (const k of ['message', 'Message', 'errorMessage', 'detail', 'title', 'description']) if (typeof v[k] === 'string') parts.push(v[k])
+    for (const k of ['errors', 'Errors', 'fields', 'validationErrors']) if (v[k]) walk(v[k])
+  }
+  walk(body)
+  return (parts.length ? [...new Set(parts)].join('; ') : JSON.stringify(body)).slice(0, 300)
+}
+
+/** GET /returns/services: free, creates nothing. Used to check the key and find the Tracked Returns 48 code. */
+export async function cdReturnServices(env: CdEnv): Promise<{ serviceCode: string; serviceName: string }[]> {
+  const b = await cdFetch(env, '/returns/services')
+  return (b?.services ?? []).map((s: any) => ({ serviceCode: String(s.serviceCode ?? ''), serviceName: String(s.serviceName ?? '') }))
+}
+
+export type ReturnAddressIn = {
+  firstName: string; lastName: string; addressLine1: string; addressLine2?: string; addressLine3?: string
+  city: string; county?: string; postcode: string
+}
+
+/** Validate and tidy the customer's address. Returns an error message or the cleaned address. */
+export function cleanCustomerAddress(b: any): { error: string } | { address: ReturnAddressIn } {
+  const s = (v: any, max: number) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+  let firstName = s(b.first_name, 150), lastName = s(b.last_name, 150)
+  // Amazon sometimes shows one name only: Royal Mail needs both, so the one name goes in both boxes' places sensibly.
+  if (!lastName && firstName.includes(' ')) { const i = firstName.lastIndexOf(' '); lastName = firstName.slice(i + 1); firstName = firstName.slice(0, i) }
+  if (!lastName) lastName = '-'
+  const address: ReturnAddressIn = {
+    firstName, lastName,
+    addressLine1: s(b.address_line1, 250), addressLine2: s(b.address_line2, 250) || undefined, addressLine3: s(b.address_line3, 250) || undefined,
+    city: s(b.city, 100), county: s(b.county, 250) || undefined, postcode: s(b.postcode, 25).toUpperCase(),
+  }
+  if (!address.firstName) return { error: 'Customer name is required' }
+  if (!address.addressLine1) return { error: 'Address line 1 (house number and street) is required' }
+  if (!/\d/.test(address.addressLine1) && !address.addressLine2) return { error: 'Address line 1 has no house number: put the house name in line 1 and the street in line 2' }
+  if (!address.city) return { error: 'Town is required' }
+  if (!/^[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}$/.test(address.postcode)) return { error: 'That does not look like a UK postcode' }
+  return { address }
+}
+
+export type DecodedDoc = { bytes: Uint8Array; mime: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/gif' } | null
+
+/** The API returns the label and QR code as strings (base64, a data: URL, or a link). Decode whatever came back. */
+export async function decodeDoc(v: unknown): Promise<DecodedDoc> {
+  const s = String(v ?? '').trim()
+  if (!s) return null
+  let bytes: Uint8Array
+  if (/^https:\/\//i.test(s)) {
+    const r = await fetch(s)
+    if (!r.ok) return null
+    bytes = new Uint8Array(await r.arrayBuffer())
+  } else {
+    try {
+      const clean = s.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '')
+      const bin = atob(clean)
+      bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    } catch { return null }
+  }
+  const h = bytes
+  if (h[0] === 0x25 && h[1] === 0x50 && h[2] === 0x44 && h[3] === 0x46) return { bytes, mime: 'application/pdf' }
+  if (h[0] === 0x89 && h[1] === 0x50 && h[2] === 0x4e && h[3] === 0x47) return { bytes, mime: 'image/png' }
+  if (h[0] === 0xff && h[1] === 0xd8) return { bytes, mime: 'image/jpeg' }
+  if (h[0] === 0x47 && h[1] === 0x49 && h[2] === 0x46) return { bytes, mime: 'image/gif' }
+  return null
+}
+
+export type CreatedReturn = { tracking: string; label: DecodedDoc; qr: DecodedDoc; uniqueItemId: string | null; serviceCode: string }
+
+/** POST /returns: make one Tracked Returns 48 label from the customer's address to Saisales.co.uk. */
+export async function cdCreateReturn(env: CdEnv, customer: ReturnAddressIn, reference: string): Promise<CreatedReturn> {
+  // Use the code Royal Mail lists for this account; fall back to TSS if the list call fails.
+  let serviceCode = CD_SERVICE_CODE
+  let list: { serviceCode: string; serviceName: string }[] = []
+  try { list = await cdReturnServices(env) } catch (e) {
+    // A bad key stops here; anything else (e.g. the list call down) falls back to TSS and lets POST /returns decide.
+    if (e instanceof ClickDropError && /\b(401|403)\b/.test(e.message)) throw e
+  }
+  if (list.length) {
+    const hit = list.find((x) => x.serviceName.toLowerCase() === CD_SERVICE_NAME.toLowerCase()) ?? list.find((x) => x.serviceCode === CD_SERVICE_CODE)
+    if (!hit) throw new ClickDropError(`Tracked Returns 48 is not on this Click & Drop account (it offers: ${list.map((x) => x.serviceName).join(', ')})`, 422)
+    serviceCode = hit.serviceCode
+  }
+  const body = {
+    service: { serviceCode },
+    shipment: {
+      shippingAddress: { ...customer, country: 'United Kingdom', countryIsoCode: 'GBR' },
+      returnAddress: RETURN_ADDRESS,
+      customerReference: { reference: reference.slice(0, 50) },
+    },
+  }
+  const r = await cdFetch(env, '/returns', { method: 'POST', body: JSON.stringify(body) })
+  const tracking = String(r?.shipment?.trackingNumber ?? '').replace(/\s+/g, '').toUpperCase()
+  if (!tracking) throw new ClickDropError('Click & Drop made no tracking number. Nothing was saved; check Click & Drop before trying again.', 502)
+  return { tracking, label: await decodeDoc(r?.label), qr: await decodeDoc(r?.qrCode), uniqueItemId: r?.shipment?.uniqueItemId ?? null, serviceCode }
+}
