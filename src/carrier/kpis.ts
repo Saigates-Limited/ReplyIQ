@@ -6,16 +6,19 @@
 //   info         carrier asked us for information           → our reply sent
 //   order_id     parcel added to the desk without an order  → order ID added (or "no customer order" confirmed)
 //   customer     carrier gave news the customer must hear   → customer told
+//   chase        claim decision overdue                     → chase sent (or decision / outcome recorded)
 //
 // Targets are in working days (England & Wales, Europe/London), counted from the day after the clock starts:
 // a step due "1 working day" after a Monday report is late from Wednesday 00:00.
 import { addWorkingDays, endOfLondonDay, workingDaysBetween } from './workdays'
+import { CARRIERS, type CarrierId } from './carriers'
 
-export type KpiStep = 'investigate' | 'claim' | 'info' | 'order_id' | 'customer'
-export const KPI_STEPS: KpiStep[] = ['investigate', 'claim', 'info', 'order_id', 'customer']
+export type KpiStep = 'investigate' | 'claim' | 'chase' | 'info' | 'order_id' | 'customer'
+export const KPI_STEPS: KpiStep[] = ['investigate', 'claim', 'chase', 'info', 'order_id', 'customer']
 export const KPI_LABEL: Record<KpiStep, { title: string; from: string; to: string }> = {
   investigate: { title: 'Raise investigation', from: 'Customer reported a delivery problem', to: 'Investigation sent to the carrier' },
   claim: { title: 'Lodge claim', from: 'Carrier said submit a claim', to: 'Claim lodged on the carrier website' },
+  chase: { title: 'Chase claim', from: 'Claim decision overdue', to: 'Chase sent, or outcome recorded' },
   info: { title: 'Answer carrier', from: 'Carrier asked for information', to: 'Information sent' },
   order_id: { title: 'Add order ID', from: 'Parcel on the desk without an order ID', to: 'Order ID added' },
   customer: { title: 'Update customer', from: 'Carrier gave news for the customer', to: 'Customer told' },
@@ -101,6 +104,19 @@ export function kpiItems(k: KpiCase, messages: KpiMessage[], opts: { targetDays:
     const lodged = msgs.find((m) => m.kind === 'claim_submitted' && +m.at >= +claimStart.at)
     // Closed or written off without a claim still counts: that is exactly the loss this KPI is meant to prevent
     out.push(item('claim', k, claimStart.at, lodged?.at ?? null, t, lodged?.sent_by ?? null, now))
+  }
+
+  // 2b. Claim lodged but no decision by the carrier's decision date → chase (or record the outcome). One clock per claim.
+  const decided = (m: any) => (m.direction === 'inbound' && /^(decision_|claim_settled)/.test(m.kind)) || m.kind === 'claim_outcome'
+  const days = CARRIERS[k.carrier as CarrierId]?.claimDecisionDays ?? 10
+  for (const sub of msgs.filter((m) => m.kind === 'claim_submitted')) {
+    const start = endOfLondonDay(addWorkingDays(sub.at, days))
+    if (msgs.some((m) => decided(m) && +m.at > +sub.at && +m.at <= +start)) continue // decided in time: nothing to chase
+    if (+start > +now) continue // not overdue yet
+    const closedAt = d(k.closed_at)
+    if (isClosed && (!closedAt || +closedAt <= +start)) continue // closed before the decision was due (or no close date): nothing to chase
+    const done = msgs.find((m) => +m.at > +start && (m.direction === 'outbound' || decided(m)))
+    out.push(item('chase', k, start, done?.at ?? null, t, done?.sent_by ?? null, now))
   }
 
   // 3. Carrier asked for information → our next email. Each request is its own clock.
