@@ -107,3 +107,25 @@ test('the Add parcel form value "royal_mail" is Royal Mail, not "Other carrier"'
   assert.equal(normaliseCarrier('Royal Mail'), 'royal_mail')
   assert.equal(normaliseCarrier('dpd'), 'dpd')
 })
+
+// 9 Dec 2026: chase an overdue claim decision, and record the final outcome.
+test('claim decision overdue starts a chase clock; a chase the next working day is on time', () => {
+  const k = base({ status: 'claim_submitted' })
+  const lodged = note('2026-11-02T10:00:00Z', 'claim_submitted') // Mon; Royal Mail decides within 10 working days → due end of Mon 16 Nov
+  const [c] = kpiItems(k, [lodged, out('2026-11-17T09:00:00Z', 'chase')], { targetDays: 1, now }).filter((i) => i.step === 'chase')
+  assert.equal(c.state, 'on_time')
+  const [c2] = kpiItems(k, [lodged], { targetDays: 1, now }).filter((i) => i.step === 'chase')
+  assert.equal(c2.state, 'overdue')
+})
+
+test('a decision or recorded outcome before the due date means nothing to chase', () => {
+  const k = base({ status: 'paid', closed_at: '2026-11-10T10:00:00Z' })
+  const items = kpiItems(k, [note('2026-11-02T10:00:00Z', 'claim_submitted'), note('2026-11-10T10:00:00Z', 'claim_outcome', { outcome: 'paid' })], { targetDays: 1, now })
+  assert.equal(items.filter((i) => i.step === 'chase').length, 0)
+})
+
+test('recording the outcome after the due date completes the chase clock', () => {
+  const k = base({ status: 'rejected', closed_at: '2026-11-18T10:00:00Z' })
+  const [c] = kpiItems(k, [note('2026-11-02T10:00:00Z', 'claim_submitted'), note('2026-11-18T10:00:00Z', 'claim_outcome', { outcome: 'rejected' })], { targetDays: 1, now }).filter((i) => i.step === 'chase')
+  assert.equal(c.state, 'late') // due end of Tue 17 Nov
+})

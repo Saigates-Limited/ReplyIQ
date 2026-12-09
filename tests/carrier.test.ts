@@ -183,3 +183,16 @@ test('"retrieve and redeliver, claim if not delivered within 72 hours" is a wait
   // a later decision clears the wait
   assert.equal(onInbound({ ...k, claim_from: '2026-12-04T23:59:59Z' }, 'decision_delivered', new Date('2026-12-03T10:00:00Z')).claim_from, null)
 })
+
+// 9 Dec 2026: final outcome of a claim
+import { onOutcome } from '../src/carrier/engine'
+test('onOutcome: paid / part paid / rejected / no claim needed close the parcel', () => {
+  const k: any = { carrier: 'royal_mail', claimed: 319, value: 319, paid: null, claim_from: null }
+  const at = new Date('2026-12-09T10:00:00Z')
+  const p = onOutcome(k, 'paid', at, 319) as any
+  assert.equal(p.status, 'paid'); assert.equal(p.paid, 319); assert.equal(p.closed_at, at); assert.equal(p.sla_due_at, null)
+  assert.equal((onOutcome(k, 'partially_paid', at, 100) as any).status, 'partially_paid')
+  assert.equal((onOutcome(k, 'rejected', at, null) as any).status, 'rejected')
+  const w = onOutcome({ ...k, claim_from: '2026-12-10' }, 'withdrawn', at, null) as any
+  assert.equal(w.status, 'closed'); assert.equal(w.claim_from, null)
+})

@@ -534,9 +534,10 @@ value (no DB change — the column has no CHECK). Bulk "Set status…" and the c
 **Migration:** `db/migrations/0030_carrier_kpis.sql` — run it in the Supabase SQL editor (additive, safe to re-run). Until it runs, the carrier desk works as before; the KPI page shows a "run 0030" banner and the order-ID tab is empty.
 - **Order ID on every carrier case.** Carrier desk → **Missing order ID** tab (and tile): one row per parcel without an order ID, each with its own deadline; type the order ID and press Save, or **No order** for parcels with no customer order (postage refunds, deliveries to us). Saving records who and when, and links the parcel to the customer case with that order ID. Parcels already on the desk when 0030 runs get **2 working days** (the one-off backlog); new parcels **1**. Overdue ones add to the Carrier desk badge.
 - **Owner per case.** Settings (gear) → *Owner of new carrier cases*; managers can change a parcel's owner on its page. KPIs are reported per owner.
-- **KPI report** (`/carriers/kpis`, `GET /api/carrier/kpis?from&to`): five clocks, each must finish within the target (default **1 working day**, England & Wales working days, Europe/London; Settings → *KPI target* / *KPIs count from*):
+- **KPI report** (`/carriers/kpis`, `GET /api/carrier/kpis?from&to`): six clocks, each must finish within the target (default **1 working day**, England & Wales working days, Europe/London; Settings → *KPI target* / *KPIs count from*):
   1. customer reported a delivery problem → investigation sent (`carrier_cases.reported_at` → first outbound email);
   2. carrier said "submit a claim" (`decision_lost` email, or status set to *Claim to submit*) → claim lodged (*Mark claim submitted*);
+  2b. claim lodged but no decision by the carrier's decision date (claim lodged + `claimDecisionDays`, 10 working days) → chase sent, or a decision / outcome recorded (*Chase claim*, 9 Dec 2026);
   3. carrier asked for information → our next email;
   4. parcel on the desk without an order ID → order ID added / *No order*;
   5. carrier news for the customer → customer told (`customer_update_due` cleared).
@@ -596,3 +597,9 @@ Brief: "ReplyIQ ↔ DeviceIQ returns link" (7 Dec 2026), Parts 1 and 4. **Source
 **Migration:** `db/migrations/0037_claim_wait.sql` (adds `carrier_cases.claim_from`; additive, safe to re-run). Run it before deploying this change.
 - A carrier reply like Royal Mail's "delivered to an incorrect address… asked the delivery office to retrieve and redeliver… if this hasn't been delivered correctly within 72 hours, submit a claim" is read as **claim_if_not_delivered**, not "submit a claim now". The parcel stays *Waiting for carrier* until `claim_from` (72 hours → 3 working days, end of day), with next step "if not delivered by <date>, submit the loss claim". The customer case gets a matching update.
 - The 15-minute cron (`claimWaitsOver`) moves it to *Claim to submit* once that date passes; this is logged as a status change, so the "Lodge claim" KPI clock starts then. If the parcel turns up first, close the case (or any later carrier decision clears the wait).
+
+## Carrier claims from wait to outcome (2026-12-09, no migration)
+- **Countdown:** a parcel waiting for redelivery (`claim_from` set by a *claim if not redelivered* reply) shows *Claim in 2d 5h* on the carrier desk and the parcel page, red when due. The 15-minute job then moves it to *Claim to submit* (the *Lodge claim* KPI starts).
+- **Claim box** on the parcel page, by status: waiting for redelivery (countdown; *No claim needed* if it turns up) → *Claim to submit* (lodge on the portal, type the claim reference and amount, **Claim lodged**) → *Claim submitted* (reference, amount, decision due; **Chase the claim** once overdue) → **Record outcome**: Paid in full / Part paid / Rejected / No claim needed. `POST /api/carrier/cases/:id/outcome {outcome, amount?, note?}` closes the parcel and logs `carrier_messages.kind = 'claim_outcome'`. Decisions in carrier emails are still read automatically.
+- Code: `onOutcome` in `src/carrier/engine.ts`, chase clock in `src/carrier/kpis.ts`, `claimBox` in `public/static/carrier.js`.
+

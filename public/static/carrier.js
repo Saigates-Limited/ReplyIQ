@@ -31,6 +31,19 @@ window.RiqCarrier = function (h) {
   const chip = (s) => `<span class="inline-block px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${STATUS_CLS[s] || 'bg-slate-100 text-slate-700'}">${esc(STATUS_LABEL[s] || s)}</span>`
   const parcelName = (k) => `<i class="fas ${CARRIER_ICON[k.carrier] || 'fa-truck'} mr-1 text-slate-400"></i>${esc(k.carrier_label || k.carrier)} <span class="font-mono">${esc(k.tracking || '—')}</span>`
   const lastRef = (k) => (k.carrier_refs || []).slice(-1)[0]
+  // Countdown to "claim if not redelivered by…" (claim_from). The 15-minute job moves the parcel to Claim to submit when it ends.
+  const countdownText = (iso) => {
+    const ms = new Date(iso) - Date.now()
+    if (ms <= 0) return 'Claim due now'
+    const m = Math.floor(ms / 60000), dd = Math.floor(m / 1440), hh = Math.floor((m % 1440) / 60), mm = m % 60
+    return `Claim in ${dd ? `${dd}d ` : ''}${dd || hh ? `${hh}h ` : ''}${dd ? '' : `${mm}m`}`.trim()
+  }
+  const claimCountdown = (k) => k.status === 'awaiting_carrier' && k.claim_from
+    ? `<span data-countdown="${esc(k.claim_from)}" title="Carrier asked us to wait for redelivery until ${esc(fmtDateTime(k.claim_from))}" class="pill text-[10px] ${new Date(k.claim_from) <= new Date() ? 'bg-red-600 text-white' : 'bg-amber-100 text-amber-900'}"><i class="fas fa-hourglass-half"></i> ${esc(countdownText(k.claim_from))}</span>` : ''
+  setInterval(() => document.querySelectorAll('[data-countdown]').forEach((el) => {
+    const iso = el.dataset.countdown; el.innerHTML = `<i class="fas fa-hourglass-half"></i> ${esc(countdownText(iso))}`
+    if (new Date(iso) <= new Date()) { el.classList.remove('bg-amber-100', 'text-amber-900'); el.classList.add('bg-red-600', 'text-white') }
+  }), 60000)
 
   // ───────── Draft review modal (one click = approve + send) ─────────
   async function openDraft(ccId, draftId, opts = {}) {
@@ -245,7 +258,7 @@ window.RiqCarrier = function (h) {
             </tr></thead>
             <tbody>${list.cases.length ? list.cases.map((k) => `
               <tr class="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" data-cc="${k.id}">
-                <td class="px-4 py-3">${chip(k.display_status)}${k.customer_update_due ? '<div class="mt-1"><span class="pill bg-sky-100 text-sky-800 text-[10px]"><i class="fas fa-bullhorn"></i> tell customer</span></div>' : ''}</td>
+                <td class="px-4 py-3">${chip(k.display_status)}${claimCountdown(k) ? `<div class="mt-1">${claimCountdown(k)}</div>` : ''}${k.customer_update_due ? '<div class="mt-1"><span class="pill bg-sky-100 text-sky-800 text-[10px]"><i class="fas fa-bullhorn"></i> tell customer</span></div>' : ''}</td>
                 <td class="px-4 py-3"><div>${parcelName(k)}</div><div class="text-xs text-slate-500">${k.order_id ? `<span class="font-mono">${esc(k.order_id)}</span>` : ''}${k.case_ref ? ` · <a href="/cases/${k.case_id}" data-link class="underline" onclick="event.stopPropagation()">${esc(k.case_ref)}</a>` : ''}${lastRef(k) ? ` · case ${esc(lastRef(k))}` : ''}</div></td>
                 <td class="px-4 py-3 hidden md:table-cell text-xs">${esc(k.issue_label)}${k.product ? `<div class="text-slate-400 truncate max-w-[14rem]">${esc(k.product)}</div>` : ''}</td>
                 <td class="px-4 py-3 whitespace-nowrap text-xs">${k.waiting_working_days != null && !['paid', 'partially_paid', 'rejected', 'closed'].includes(k.status) ? `<span class="${k.display_status === 'sla_breach' ? 'deadline-overdue font-semibold' : ''}">${k.waiting_working_days} wd</span>` : '—'}${k.sla_due_at && ['awaiting_carrier', 'claim_submitted', 'escalated'].includes(k.status) ? `<div class="text-slate-400">due ${fmtDate(k.sla_due_at)}</div>` : ''}</td>
@@ -366,6 +379,41 @@ window.RiqCarrier = function (h) {
   }
 
   // ───────── One parcel ─────────
+  // ───────── Claim box: wait → lodge → decision (chase if late) → outcome ─────────
+  const OUTCOMES = [['paid', 'Paid in full'], ['partially_paid', 'Part paid'], ['rejected', 'Rejected'], ['withdrawn', 'No claim needed (parcel found / delivered)']]
+  function claimBox(k, messages) {
+    const portal = k.carrier === 'royal_mail' ? 'the Royal Mail business claims portal (Account Claims)' : "the carrier's claims process"
+    const lodged = [...(messages || [])].reverse().find((m) => m.kind === 'claim_submitted')
+    const outcome = [...(messages || [])].reverse().find((m) => m.kind === 'claim_outcome')
+    const box = (title, body, tone = 'border-slate-200') => `<div id="claim-box" class="bg-white rounded-xl shadow-sm p-4 border ${tone}"><h2 class="font-semibold mb-2"><i class="fas fa-file-invoice-dollar mr-2 text-slate-400"></i>${title}</h2>${body}</div>`
+    const outcomeForm = (preset = 'paid') => `
+      <div class="mt-3 border-t border-slate-100 pt-3"><div class="text-xs font-semibold text-slate-600 mb-2">Record the outcome</div>
+        <div class="grid grid-cols-2 gap-2">
+          <select data-oc class="field-input text-sm mt-0 col-span-2">${OUTCOMES.map(([v, l]) => `<option value="${v}" ${v === preset ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          <input data-oc-amount type="number" step="0.01" min="0" class="field-input text-sm mt-0" placeholder="Amount paid (£)" value="${esc(k.claimed ?? k.value ?? '')}">
+          <input data-oc-note class="field-input text-sm mt-0" placeholder="Note (optional)">
+        </div>
+        <button data-oc-save class="mt-2 px-3 py-1.5 rounded-md bg-slate-900 text-white text-sm"><i class="fas fa-check mr-1"></i>Record outcome</button></div>`
+    if (k.status === 'awaiting_carrier' && k.claim_from) return box('Claim: waiting for redelivery', `
+      <p class="text-sm">${esc(k.carrier_label || k.carrier)} asked us to wait while they redeliver. If it isn't delivered by <strong>${esc(fmtDateTime(k.claim_from))}</strong>, the parcel moves to <em>Claim to submit</em> automatically.</p>
+      <div class="mt-2">${claimCountdown(k)}</div>
+      <p class="mt-2 text-xs text-slate-500">If the customer confirms it arrived, record "No claim needed".</p>${outcomeForm('withdrawn')}`, 'border-amber-200')
+    if (k.status === 'claim_form_needed') return box('Claim: lodge it now', `
+      <ol class="text-sm list-decimal ml-5 space-y-1"><li>Lodge the claim on ${esc(portal)} (the <em>Claim pack</em> email below has the wording to paste).</li><li>Type the claim reference and amount here and press <strong>Claim lodged</strong>. The decision clock starts then.</li></ol>
+      <div class="mt-3 grid grid-cols-2 gap-2"><input data-cl-ref class="field-input text-sm mt-0 font-mono" placeholder="Claim reference" value="${esc(k.claim_ref || '')}"><input data-cl-amt type="number" step="0.01" min="0" class="field-input text-sm mt-0" placeholder="Amount (£)" value="${esc(k.claimed ?? k.value ?? '')}"></div>
+      <button data-cl-save class="mt-2 px-3 py-1.5 rounded-md bg-emerald-600 text-white text-sm"><i class="fas fa-check mr-1"></i>Claim lodged</button>`, 'border-red-200')
+    if (['claim_submitted', 'escalated'].includes(k.status)) {
+      const late = k.display_status === 'sla_breach'
+      return box(late ? 'Claim: decision overdue, chase now' : 'Claim: waiting for the decision', `
+        <dl class="grid grid-cols-2 gap-y-1 text-sm"><dt class="text-slate-500">Reference</dt><dd class="font-mono">${esc(k.claim_ref || '—')}</dd><dt class="text-slate-500">Claimed</dt><dd>${money(k.claimed)}</dd>
+          <dt class="text-slate-500">Lodged</dt><dd>${lodged ? esc(fmtDateTime(lodged.sent_at)) : '—'}</dd><dt class="text-slate-500">Decision due</dt><dd class="${late ? 'deadline-overdue font-semibold' : ''}">${fmtDate(k.sla_due_at)}</dd></dl>
+        ${late ? `<button data-make="chase" class="mt-2 px-3 py-1.5 rounded-md bg-red-600 text-white text-sm"><i class="fas fa-bullhorn mr-1"></i>Chase the claim</button><p class="mt-1 text-xs text-slate-500">Or chase on the portal / by phone and add a note, then record the outcome when it comes.</p>` : '<p class="mt-2 text-xs text-slate-500">ReplyIQ reads the carrier\'s emails. If the decision comes on the portal or by letter, record it here.</p>'}
+        ${outcomeForm('paid')}`, late ? 'border-red-300' : 'border-sky-200')
+    }
+    if (outcome && ['paid', 'partially_paid', 'rejected', 'closed'].includes(k.status)) return box('Claim: outcome', `<p class="text-sm">${esc(outcome.summary || outcome.body)}</p><p class="text-xs text-slate-500 mt-1">${esc(fmtDateTime(outcome.sent_at))}</p>`, 'border-emerald-200')
+    return ''
+  }
+
   async function renderParcel(id) {
     app.innerHTML = `<p class="text-slate-500"><i class="fas fa-spinner fa-spin mr-2"></i>Loading parcel…</p>`
     let data
@@ -388,7 +436,7 @@ window.RiqCarrier = function (h) {
         <a href="/carriers" data-link class="text-sm text-slate-500 hover:text-slate-800"><i class="fas fa-arrow-left mr-1"></i>Carrier desk</a>
         <header class="mt-2 mb-4 flex flex-wrap items-start justify-between gap-3">
           <div><h1 class="text-2xl font-bold">${parcelName(k)}</h1>
-            <div class="mt-1 flex flex-wrap items-center gap-2 text-sm">${chip(k.display_status)}<span class="text-slate-500">${esc(k.issue_label)}</span>${k.case_ref ? `<a href="/cases/${k.case_id}" data-link class="text-xs px-2 py-0.5 rounded-full bg-slate-100 hover:bg-slate-200"><i class="fab fa-amazon mr-1"></i>${esc(k.case_ref)} · ${esc(k.customer_first_name || '')}</a>` : ''}${k.order_id ? `<span class="font-mono text-xs text-slate-500">${esc(k.order_id)}</span>` : ''}</div>
+            <div class="mt-1 flex flex-wrap items-center gap-2 text-sm">${chip(k.display_status)}${claimCountdown(k)}<span class="text-slate-500">${esc(k.issue_label)}</span>${k.case_ref ? `<a href="/cases/${k.case_id}" data-link class="text-xs px-2 py-0.5 rounded-full bg-slate-100 hover:bg-slate-200"><i class="fab fa-amazon mr-1"></i>${esc(k.case_ref)} · ${esc(k.customer_first_name || '')}</a>` : ''}${k.order_id ? `<span class="font-mono text-xs text-slate-500">${esc(k.order_id)}</span>` : ''}</div>
             ${k.next_action ? `<div class="mt-2 text-sm"><i class="fas fa-arrow-right mr-1 text-slate-400"></i>${esc(k.next_action)}${k.next_due ? ` <span class="text-slate-400">· ${fmtDate(k.next_due)}</span>` : ''}</div>` : ''}
           </div>
           <div class="flex flex-wrap gap-2">${live.map((d) => `<button data-draft="${d.id}" class="px-3 py-2 rounded-md bg-emerald-600 text-white text-sm"><i class="fas fa-paper-plane mr-1"></i>Review ${esc((KIND_LABEL[d.kind] || d.kind).toLowerCase())}</button>`).join('')}</div>
@@ -411,7 +459,7 @@ window.RiqCarrier = function (h) {
               ${data.drafts.filter((d) => d.status === 'sent').length ? `<details class="mt-3 text-sm"><summary class="cursor-pointer text-slate-600">${data.drafts.filter((d) => d.status === 'sent').length} sent</summary><ul class="mt-2 space-y-1 text-xs">${data.drafts.filter((d) => d.status === 'sent').map((d) => `<li>${fmtDateTime(d.sent_at)} · ${esc(KIND_LABEL[d.kind] || d.kind)} · ${esc(d.sent_by_name || '')}</li>`).join('')}</ul></details>` : ''}
             </div>
           </div>
-          <aside class="xl:col-span-2 bg-white rounded-xl shadow-sm p-4">
+          <aside class="xl:col-span-2 space-y-4">${claimBox(k, data.messages)}<div class="bg-white rounded-xl shadow-sm p-4">
             <div class="flex items-center justify-between mb-3"><h2 class="font-semibold">Details</h2><span id="cp-saved" class="text-xs text-emerald-600 opacity-0 transition-opacity">Saved</span></div>
             <div class="grid grid-cols-2 gap-3">
               <div><label class="field-label">Status</label><select data-p="status" class="field-input text-sm">${Object.entries(STATUS_LABEL).filter(([v]) => v !== 'sla_breach').map(([v, l]) => `<option value="${v}" ${k.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -432,7 +480,7 @@ window.RiqCarrier = function (h) {
               <dt>Carrier's last reply</dt><dd>${fmtDateTime(k.last_carrier_at)}${k.carrier_reply_type ? ` (${esc(k.carrier_reply_type.replace('_', ' '))})` : ''}</dd>
               <dt>Reply due</dt><dd>${fmtDate(k.sla_due_at)}</dd><dt>Source</dt><dd>${esc(k.source)}</dd>
             </dl>
-          </aside>
+          </div></aside>
         </div>
       </section>`
     const saved = document.getElementById('cp-saved')
@@ -445,6 +493,19 @@ window.RiqCarrier = function (h) {
     app.querySelectorAll('[data-make]').forEach((b) => (b.onclick = async () => {
       try { const { data: r } = await axios.post(`/api/carrier/cases/${id}/drafts`, { kind: b.dataset.make }); openDraft(id, r.draft.id, { onDone: () => renderParcel(id) }) } catch (e) { err(e) }
     }))
+    document.querySelector('[data-cl-save]')?.addEventListener('click', async (e) => {
+      const ref = app.querySelector('[data-cl-ref]').value.trim(), amt = app.querySelector('[data-cl-amt]').value
+      if (!ref && !confirm('No claim reference typed. Record the claim as lodged anyway?')) return
+      e.target.disabled = true
+      try { await axios.post(`/api/carrier/cases/${id}/claim-submitted`, { claim_ref: ref, claimed: amt }); toast('Claim recorded — decision clock started'); renderParcel(id) } catch (ex) { err(ex); e.target.disabled = false }
+    })
+    document.querySelector('[data-oc-save]')?.addEventListener('click', async (e) => {
+      const outcome = app.querySelector('[data-oc]').value, amount = app.querySelector('[data-oc-amount]').value, note = app.querySelector('[data-oc-note]').value
+      const label = (OUTCOMES.find(([v]) => v === outcome) || [])[1]
+      if (!confirm(`Record "${label}"${['paid', 'partially_paid'].includes(outcome) ? ` (£${Number(amount || 0).toFixed(2)})` : ''} and close this parcel?`)) return
+      e.target.disabled = true
+      try { await axios.post(`/api/carrier/cases/${id}/outcome`, { outcome, amount: ['paid', 'partially_paid'].includes(outcome) ? amount : '', note }); toast('Outcome recorded'); renderParcel(id) } catch (ex) { err(ex); e.target.disabled = false }
+    })
     document.getElementById('cp-note-add').onclick = async () => {
       const t = document.getElementById('cp-note').value.trim(); if (!t) return
       try { await axios.post(`/api/carrier/cases/${id}/note`, { text: t }); renderParcel(id) } catch (e) { err(e) }
@@ -488,7 +549,7 @@ window.RiqCarrier = function (h) {
             <button id="kp-go" class="px-3 py-2 rounded-md bg-slate-900 text-white">Show</button>
           </div>
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3 mb-5">${r.steps.map((x) => `
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-6 gap-3 mb-5">${r.steps.map((x) => `
           <div class="bg-white rounded-xl shadow-sm p-4">
             <div class="text-sm font-semibold">${esc(x.title)}</div>
             <div class="text-[11px] text-slate-500 leading-tight mt-0.5">${esc(x.from)} → ${esc(x.to.charAt(0).toLowerCase() + x.to.slice(1))}</div>

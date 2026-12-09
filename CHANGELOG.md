@@ -3,6 +3,11 @@
 Newest first. One line per change that reached `main` (merging deploys). Pull request and migration numbers are in brackets.
 
 ## December 2026
+- 9 Dec: Carrier claims, start to finish: a countdown while the carrier redelivers; a Claim box on the parcel page to mark the claim lodged, chase an overdue decision and record the outcome (paid, part paid, rejected, no claim needed); new KPI "Chase claim" (chase within 1 working day of the decision date) (#30).
+- 9 Dec: Click & Drop labels: RET- reference, duplicate lock, shared pause after Royal Mail errors, label only for a logged return (#29, migration 0038).
+- 9 Dec: Carrier desk waits for redelivery before claiming when the carrier asks (#26, migration 0037).
+- 9 Dec: Saisales refunds: agents' £15 limit is per order in total; approvals only for the exact text the manager saw (#28).
+- 9 Dec: Saisales: a quoted order links only when the sender's email matches the order (#27).
 - 8 Dec: Return labels screen asks for the order number, tracking number, SKU and tracking note in a box on the page instead of a browser pop-up (Planned item 6).
 - 7 Dec: DeviceIQ returns feed and Royal Mail tracking for returns.
 - 7 Dec: Return label PDFs are read in a background tab (#20).

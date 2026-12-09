@@ -102,10 +102,27 @@ export function onClaimSubmitted(k: CarrierCaseRow, at: Date, claimRef: string |
     claim_ref: claimRef ?? k.claim_ref,
     claimed: claimed ?? num(k.claimed) ?? num(k.value) ?? undefined,
     sla_due_at: sla,
-    next_action: `Wait for ${c.short} claim decision – due ${ymd(sla)}`,
+    next_action: `Wait for ${c.short} claim decision – chase if nothing by ${ymd(sla)}, then record the outcome`,
     next_due: ymd(sla),
     closed_at: null,
   } as Patch
+}
+
+export type ClaimOutcome = 'paid' | 'partially_paid' | 'rejected' | 'withdrawn'
+export const OUTCOME_LABEL: Record<ClaimOutcome, string> = {
+  paid: 'Paid in full', partially_paid: 'Part paid', rejected: 'Rejected', withdrawn: 'No claim needed (parcel found / delivered)',
+}
+
+/** Staff record the final outcome of a claim (portal decision, letter, phone call, or the parcel turned up). Closes the case. */
+export function onOutcome(k: CarrierCaseRow, outcome: ClaimOutcome, at: Date, amount: number | null): Patch {
+  const c = CARRIERS[k.carrier]
+  const base = { sla_due_at: null, claim_from: null, closed_at: at, carrier_reply_type: 'decision', next_due: null } as Patch
+  if (outcome === 'paid' || outcome === 'partially_paid') {
+    const paid = amount ?? num(k.claimed) ?? num(k.value) ?? 0
+    return { ...base, status: outcome, paid, paid_on: ymd(at), next_action: outcome === 'paid' ? `Nothing – ${c.short} paid £${paid.toFixed(2)}` : `${c.short} part paid £${paid.toFixed(2)} – accepted` } as Patch
+  }
+  if (outcome === 'rejected') return { ...base, status: 'rejected', next_action: `${c.short} rejected the claim – challenge it or write it off` } as Patch
+  return { ...base, status: 'closed', next_action: 'Closed – no claim needed' } as Patch
 }
 
 /** A carrier email arrived and was classified. */

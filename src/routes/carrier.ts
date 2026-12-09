@@ -5,7 +5,7 @@ import { getDb, type Bindings } from '../db'
 import { requireManager, type Vars } from '../auth'
 import { accessToken, listConnections, sendEmail, messageIdHeader } from '../gmail'
 import { CARRIERS, normaliseCarrier, normaliseTracking, carrierOfTracking, type CarrierId } from '../carrier/carriers'
-import { onOutbound, onClaimSubmitted, CLOSED_STATUSES, ON_US_STATUSES, WAITING_STATUSES, STATUS_LABEL, type CarrierStatus } from '../carrier/engine'
+import { onOutbound, onClaimSubmitted, onOutcome, OUTCOME_LABEL, type ClaimOutcome, CLOSED_STATUSES, ON_US_STATUSES, WAITING_STATUSES, STATUS_LABEL, type CarrierStatus } from '../carrier/engine'
 import { ISSUE_LABEL, detectCarrierIssue } from '../carrier/detect'
 import { inboundLabel } from '../carrier/classify'
 import type { DraftKind } from '../carrier/templates'
@@ -353,6 +353,29 @@ carrierApi.post('/cases/:id/claim-submitted', async (c) => {
   } finally { await sql.end() }
 })
 
+// POST /api/carrier/cases/:id/outcome { outcome: paid|partially_paid|rejected|withdrawn, amount?, note? } → final result of the claim
+carrierApi.post('/cases/:id/outcome', async (c) => {
+  const id = Number(c.req.param('id'))
+  const user = c.get('user')
+  const b = (await c.req.json().catch(() => ({}))) as { outcome?: string; amount?: number | string; note?: string }
+  const outcome = String(b.outcome ?? '') as ClaimOutcome
+  if (!(outcome in OUTCOME_LABEL)) return c.json({ error: 'Choose the outcome' }, 400)
+  const amount = b.amount !== undefined && b.amount !== '' && Number.isFinite(Number(b.amount)) ? Math.round(Number(b.amount) * 100) / 100 : null
+  if ((outcome === 'paid' || outcome === 'partially_paid') && !(amount != null && amount > 0)) return c.json({ error: 'Enter the amount paid' }, 400)
+  const note = String(b.note ?? '').trim().slice(0, 500)
+  const sql = getDb(c.env)
+  try {
+    const k = await loadCarrierCase(sql, id)
+    if (!k) return c.json({ error: 'Carrier case not found' }, 404)
+    const at = new Date()
+    await applyPatch(sql, id, onOutcome(k, outcome, at, amount))
+    const text = `Claim outcome: ${OUTCOME_LABEL[outcome]}${amount != null ? ` £${amount.toFixed(2)}` : ''}${note ? ` – ${note}` : ''}`
+    await sql`INSERT INTO carrier_messages (carrier_case_id, direction, kind, body, summary, extracted, sent_by, sent_at)
+              VALUES (${id}, 'note', 'claim_outcome', ${text}, ${`${user.name} recorded: ${OUTCOME_LABEL[outcome]}${amount != null ? ` £${amount.toFixed(2)}` : ''}`}, ${sql.json({ outcome, amount, to: onOutcome(k, outcome, at, amount).status } as any)}, ${user.id}, ${at})`
+    return c.json({ carrier_case: decorate(await loadCarrierCase(sql, id)) })
+  } finally { await sql.end() }
+})
+
 // POST /api/carrier/cases/:id/note { text }
 carrierApi.post('/cases/:id/note', async (c) => {
   const id = Number(c.req.param('id'))
@@ -454,7 +477,7 @@ carrierApi.get('/kpis', async (c) => {
     const ids = cases.map((k) => k.id)
     const msgs = ids.length ? await sql`SELECT carrier_case_id, direction, kind, sent_at, sent_by, extracted FROM carrier_messages
                                         WHERE carrier_case_id = ANY(string_to_array(${ids.join(',')}, ',')::int[])
-                                          AND (direction IN ('inbound','outbound') OR kind IN ('claim_submitted','status_change'))
+                                          AND (direction IN ('inbound','outbound') OR kind IN ('claim_submitted','status_change','claim_outcome'))
                                           AND kind NOT IN ('auto_ack','notification')` : []
     const byCase = new Map<number, KpiMessage[]>()
     for (const m of msgs as any[]) { const l = byCase.get(m.carrier_case_id) ?? []; l.push(m); byCase.set(m.carrier_case_id, l) }
