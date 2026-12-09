@@ -1,6 +1,7 @@
 // Shopify (Saisales.co.uk) routes: connection status, the order on a case, refunds and returns.
 // Every action on Shopify is taken by a logged-in member of staff pressing a button after a confirmation screen;
 // nothing here runs on a schedule. Each action is written to shopify_actions (who, what, amount, result).
+import { orderBelongsTo } from '../saisales'
 import { Hono } from 'hono'
 import { getDb, type Bindings, type Sql } from '../db'
 import { requireManager, type Vars } from '../auth'
@@ -96,15 +97,25 @@ shopifyApi.get('/cases/:id', async (c) => {
     if (k.channel !== 'shopify') return c.json({ configured: true, order: null, not_saisales: true })
     let o = k.shopify_order_gid ? await getOrder(c.env, sql, k.shopify_order_gid) : null
     let how = o ? 'linked' : null
-    if (!o && k.order_id) { o = await findOrderByName(c.env, sql, k.order_id); if (o) how = 'order number on the case' }
+    const email = k.customer_email || k.customer_reply_to
+    // Quoted order numbers are only trusted when the order was placed with the case's email (security audit 6 Dec 2026).
+    // Otherwise staff see the number but no details, and can link it by hand after checking (POST /link).
+    let unverified: string | null = null
+    if (!o && k.order_id) {
+      const f = await findOrderByName(c.env, sql, k.order_id)
+      if (f && orderBelongsTo(f, email)) { o = f; how = 'order number on the case' } else if (f) unverified = f.name
+    }
     if (!o) {
       const [m] = await sql`SELECT string_agg(body, ' ') AS t FROM messages WHERE case_id = ${id} AND direction = 'inbound' AND kind IS DISTINCT FROM 'event'`
-      for (const r of orderRefsInText(String(m?.t ?? ''))) { o = await findOrderByName(c.env, sql, r); if (o) { how = `order number ${r} in the customer's message`; break } }
+      for (const r of orderRefsInText(String(m?.t ?? ''))) {
+        const f = await findOrderByName(c.env, sql, r)
+        if (f && orderBelongsTo(f, email)) { o = f; how = `order number ${r} in the customer's message`; break }
+        if (f && !unverified) unverified = f.name
+      }
     }
-    const email = k.customer_email || k.customer_reply_to
     if (!o && email && !/@marketplace\.amazon\./i.test(email)) { o = (await findOrdersByEmail(c.env, sql, email, 1))[0] ?? null; if (o) how = "customer's latest order (same email)" }
     const others = email && !/@marketplace\.amazon\./i.test(email) ? (await findOrdersByEmail(c.env, sql, email, 5)).map((x: any) => ({ gid: x.id, name: x.name, placed: String(x.processedAt ?? x.createdAt).slice(0, 10), total: x.currentTotalPriceSet?.shopMoney?.amount })) : []
-    if (!o) return c.json({ configured: true, order: null, other_orders: others })
+    if (!o) return c.json({ configured: true, order: null, other_orders: others, unverified_order: unverified })
     await attachOrderToCase(sql, id, o)
     const actions = await sql`SELECT a.id, a.kind, a.status, a.amount, a.reason, a.error, a.created_at, u.name AS by FROM shopify_actions a LEFT JOIN users u ON u.id = a.created_by WHERE a.case_id = ${id} ORDER BY a.created_at DESC LIMIT 20`.catch(() => [])
     return c.json({ configured: true, matched_by: how, order: await staffView(c, sql, o), other_orders: others.filter((x: any) => x.gid !== o.id), actions })
@@ -124,7 +135,8 @@ shopifyApi.post('/cases/:id/link', async (c) => {
     if (!o) return c.json({ error: `No Saisales order ${order_name} on Shopify` }, 404)
     await sql`UPDATE cases SET shopify_order_gid = NULL, order_id = ${o.name} WHERE id = ${id}`
     await attachOrderToCase(sql, id, o)
-    await sql`INSERT INTO messages (case_id, direction, sender, body, kind, sent_at) VALUES (${id}, 'inbound', 'ReplyIQ', ${`Shopify order ${o.name} linked by ${c.get('user').name}.`}, 'event', now())`.catch(() => {})
+    const differs = !orderBelongsTo(o, k.customer_email || k.customer_reply_to)
+    await sql`INSERT INTO messages (case_id, direction, sender, body, kind, sent_at) VALUES (${id}, 'inbound', 'ReplyIQ', ${`Shopify order ${o.name} linked by ${c.get('user').name}.${differs ? ' The order was placed with a different email address from this case.' : ''}`}, 'event', now())`.catch(() => {})
     return c.json({ ok: true, order: o.name })
   } catch (e) { return fail(c, e) } finally { await sql.end() }
 })

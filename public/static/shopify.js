@@ -42,7 +42,7 @@ window.RiqShopify = function (h) {
     const others = (d.other_orders || []).length ? `<div class="mt-2 text-xs text-slate-500">Other orders from this email: ${d.other_orders.map((x) => `<button data-link-order="${esc(x.name)}" class="font-mono underline">${esc(x.name)}</button> (${fmtDate(x.placed)}, ${money(x.total)})`).join(', ')}</div>` : ''
     if (!d.order) {
       el.innerHTML = `<div class="bg-white rounded-xl shadow-sm p-5"><h2 class="font-semibold mb-2"><i class="fab fa-shopify mr-2 text-emerald-600"></i>Saisales order</h2>
-        <p class="text-sm text-slate-500">No Shopify order found for this customer. If they gave an order number, link it here. The AI will ask the customer for it otherwise.</p>${linkBox}${others}</div>`
+        <p class="text-sm text-slate-500">No Shopify order found for this customer. If they gave an order number, link it here. The AI will ask the customer for it otherwise.</p>${d.unverified_order ? `<p class="mt-2 text-xs text-amber-700"><i class="fas fa-triangle-exclamation mr-1"></i>The customer quoted ${esc(d.unverified_order)}, but that order was placed with a different email address, so it is not linked. Check who they are before linking it or sharing any order details.</p>` : ''}${linkBox}${others}</div>`
       wireLink(caseId, el); return
     }
     const o = d.order, f = o.facts

@@ -102,6 +102,14 @@ export function customerOf(m: GmailMessage): { address: string; name: string; te
 }
 
 /** The customer's own words: quoted history removed even when the reply is very short ("Is it unlocked?"). */
+/** True when the Shopify order was placed with this email address. A quoted order number alone proves nothing: anyone can
+ *  type someone else's order number, so a case is linked to an order (and gets its details) only when the emails match. */
+export function orderBelongsTo(order: { email?: string | null } | null | undefined, address: string | null | undefined): boolean {
+  const a = String(address ?? '').trim().toLowerCase()
+  const e = String(order?.email ?? '').trim().toLowerCase()
+  return !!a && !!e && a === e
+}
+
 export function ownWords(raw: string) {
   let t = stripQuoted(raw)
   for (const re of [/\n?\s*On .{10,160}\bwrote:\s*$/s, /\n?\s*-{2,}\s*Original Message\s*-{2,}[\s\S]*$/i, /\n?\s*From: .*\n(?:Sent|Date): [\s\S]*$/i]) t = t.replace(re, '')
@@ -142,18 +150,26 @@ export async function syncSaisalesMailbox(env: Bindings, sql: Sql, conn: GmailCo
     const { first: firstName, last: lastName } = splitName(first.name || '')
 
     // Shopify order: quoted order number first, then the customer's latest order.
+    // A quoted order is used only if it was placed with the sender's email (security audit 6 Dec 2026: otherwise a stranger
+    // could quote someone else's order number, see that customer's order and take over their case).
     let order: any = null
+    const unverifiedRefs: string[] = []
     if (shopify) {
       try {
         const refs = [...new Set([first.form?.orderRef, ...orderRefsInText(subject), ...inbound.flatMap((m) => orderRefsInText(customerOf(m).text))].filter(Boolean) as string[])]
-        for (const r of refs) { order = await findOrderByName(env, sql, r); if (order) break }
+        for (const r of refs) {
+          const o = await findOrderByName(env, sql, r)
+          if (o && orderBelongsTo(o, first.address)) { order = o; break }
+          if (o) unverifiedRefs.push(o.name)
+        }
         if (!order) order = (await findOrdersByEmail(env, sql, first.address, 1))[0] ?? null
       } catch (e: any) { result.skipped.push({ thread: tid, reason: `saisales: Shopify lookup failed (${String(e?.message ?? e).slice(0, 120)}); case kept without order` }) }
     }
 
     // Existing case: same thread, else an open Saisales case on the same order, else the same email already imported.
     let [kase] = await sql`SELECT id, status, last_customer_message_at, gmail_thread_id FROM cases WHERE gmail_thread_id = ${tid} AND channel = 'shopify' LIMIT 1`
-    if (!kase && order) [kase] = await sql`SELECT id, status, last_customer_message_at, gmail_thread_id FROM cases WHERE shopify_order_gid = ${order.id} AND channel = 'shopify' AND archived_at IS NULL ORDER BY id DESC LIMIT 1`
+    if (!kase && order) [kase] = await sql`SELECT id, status, last_customer_message_at, gmail_thread_id FROM cases WHERE shopify_order_gid = ${order.id} AND channel = 'shopify' AND archived_at IS NULL
+                                             AND lower(customer_email) = ${first.address} ORDER BY id DESC LIMIT 1`
     if (!kase) {
       const rfc = header(inbound[0], 'Message-ID')
       if (rfc) [kase] = await sql`SELECT c.id, c.status, c.last_customer_message_at, c.gmail_thread_id FROM messages m JOIN cases c ON c.id = m.case_id WHERE m.rfc_message_id = ${rfc} AND c.channel = 'shopify' LIMIT 1`
@@ -169,14 +185,21 @@ export async function syncSaisalesMailbox(env: Bindings, sql: Sql, conn: GmailCo
       result.casesNew++
     } else if (kase.gmail_thread_id !== tid) {
       // Newer conversation about the same order → replies go on the latest thread, from the mailbox it arrived in.
-      await sql`UPDATE cases SET gmail_thread_id = ${tid}, mailbox_id = ${conn.id}, customer_reply_to = ${latest.address || first.address}
+      // The reply address is never changed here: only the case's own customer gets this far (verified order + same email).
+      await sql`UPDATE cases SET gmail_thread_id = ${tid}, mailbox_id = ${conn.id}
                 WHERE id = ${kase.id} AND COALESCE((SELECT max(sent_at) FROM messages WHERE case_id = ${kase.id}), 'epoch') < ${latestAt}`
     }
     // The customer wrote again on a case whose details were cleared by the daily clean-up: take the name and reply address
     // from this email so staff can reply (same as the Amazon sync).
     await sql`UPDATE cases SET customer_first_name = CASE WHEN customer_first_name IS NULL OR customer_first_name = 'Customer' THEN ${firstName} ELSE customer_first_name END,
-                customer_reply_to = COALESCE(customer_reply_to, ${latest.address || first.address}), customer_email = COALESCE(customer_email, ${first.address}), pii_purged_at = NULL
+                customer_reply_to = COALESCE(customer_reply_to, ${first.address}), customer_email = COALESCE(customer_email, ${first.address}), pii_purged_at = NULL
               WHERE id = ${kase.id} AND pii_purged_at IS NOT NULL`.catch(() => {})
+    for (const name of unverifiedRefs) {
+      const note = `Order ${name} was quoted, but it was placed with a different email address, so it was not linked and its details are not shown. Check who the sender is before linking it or sharing any order details.`
+      await sql`INSERT INTO messages (case_id, direction, sender, body, kind, sent_at)
+                SELECT ${kase.id}, 'inbound', 'ReplyIQ', ${note}, 'event', now()
+                WHERE NOT EXISTS (SELECT 1 FROM messages WHERE case_id = ${kase.id} AND kind = 'event' AND body = ${note})`.catch(() => {})
+    }
     if (order) await attachOrderToCase(sql, kase.id, order).catch((e) => result.skipped.push({ thread: tid, reason: `saisales: order not saved (${String(e?.message ?? e).slice(0, 80)})` }))
 
     const pendingTone: { id: number; text: string }[] = []
@@ -206,7 +229,14 @@ export async function syncSaisalesMailbox(env: Bindings, sql: Sql, conn: GmailCo
       if (r?.reopened) await sql`INSERT INTO messages (case_id, direction, sender, body, kind, sent_at)
                   VALUES (${kase.id}, 'inbound', 'ReplyIQ', 'Reopened: the customer wrote again after the case was resolved.', 'event', now())`.catch(() => {})
     }
-    if (latest.address && EMAIL.test(latest.address)) await sql`UPDATE cases SET customer_reply_to = ${latest.address} WHERE id = ${kase.id} AND customer_reply_to IS DISTINCT FROM ${latest.address}`
+    // Never move an existing case's reply address to whoever wrote last; flag it for staff instead.
+    if (latest.address && EMAIL.test(latest.address)) {
+      const note = 'A later message on this case came from a different email address. Replies still go to the original address; check before changing it.'
+      await sql`INSERT INTO messages (case_id, direction, sender, body, kind, sent_at)
+                SELECT ${kase.id}, 'inbound', 'ReplyIQ', ${note}, 'event', now()
+                WHERE EXISTS (SELECT 1 FROM cases WHERE id = ${kase.id} AND customer_reply_to IS NOT NULL AND lower(customer_reply_to) <> ${latest.address})
+                  AND NOT EXISTS (SELECT 1 FROM messages WHERE case_id = ${kase.id} AND kind = 'event' AND body = ${note})`.catch(() => {})
+    }
     for (const p of pendingTone.slice(0, 5)) {
       try {
         const [k] = await sql`SELECT * FROM cases WHERE id = ${kase.id}`

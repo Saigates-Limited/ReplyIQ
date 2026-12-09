@@ -182,3 +182,12 @@ test('refundAllowed counts earlier refunds on the order for agents; managers unl
   assert.equal(shop.refundedSoFar({ refunds: [{ totalRefundedSet: { shopMoney: { amount: '12.50' } } }, { totalRefundedSet: { shopMoney: { amount: '2.5' } } }] }), 15)
   assert.equal(shop.refundedSoFar({}), 0)
 })
+
+// Security audit 6 Dec 2026: a quoted order number links only when the order's email is the sender's.
+test('orderBelongsTo: same email (any case/spaces) → true; different, missing or empty → false', () => {
+  assert.equal(ss.orderBelongsTo({ email: 'Jo@Example.com ' }, 'jo@example.com'), true)
+  assert.equal(ss.orderBelongsTo({ email: 'jo@example.com' }, 'stranger@example.com'), false)
+  assert.equal(ss.orderBelongsTo({ email: null }, 'jo@example.com'), false)
+  assert.equal(ss.orderBelongsTo({ email: 'jo@example.com' }, ''), false)
+  assert.equal(ss.orderBelongsTo(null, 'jo@example.com'), false)
+})
