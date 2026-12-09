@@ -993,6 +993,11 @@
     let labelPoll = null
     const stopPoll = () => { if (labelPoll) { clearInterval(labelPoll); labelPoll = null } }
     async function labelState() { const { data } = await axios.get(`/api/return-labels/for-case/${caseId}`); return data }
+    function hintQrWording() {
+      if (!/qr code/i.test(text.value)) toast('QR code attached. Say so in the reply, e.g. "If you have no printer, show the attached QR code at a Post Office and they will print the label for you."')
+    }
+    // Click & Drop on: the label is made at once from the customer's address and attached here (with the QR code if ticked).
+    const cdMake = (order, replace) => returnsUI.clickDropModal(async (r) => { await loadFiles(); hintWording(); if (r?.qr_attached) hintQrWording(); refreshBadges?.(); showLabelPanel() }, { order, caseId: Number(caseId), replace })
     function hintWording() {
       if (!saysAttached(text.value)) toast('Label attached. Say so in the reply, e.g. "Your prepaid Royal Mail return label is attached."')
     }
@@ -1008,7 +1013,8 @@
       const close = '<button data-lp="close" class="ml-2 text-xs text-violet-700 underline">Close</button>'
       if (onReply) {
         stopPoll()
-        labelPanel.innerHTML = `<i class="fas fa-circle-check text-emerald-600 mr-1"></i>Label <b>${esc(onReply.tracking_number)}</b> is attached to this reply.${close}`
+        const qrOn = files.some((f) => f.filename.includes('QR_code_' + onReply.tracking_number))
+        labelPanel.innerHTML = `<i class="fas fa-circle-check text-emerald-600 mr-1"></i>Label <b>${esc(onReply.tracking_number)}</b> is attached to this reply${qrOn ? ', with its QR code' : ''}.${onReply.has_qr && !qrOn ? ` <button data-lp="attach-qr" data-id="${onReply.id}" class="ml-2 px-2 py-0.5 rounded border border-violet-300 text-xs" title="For a customer with no printer"><i class="fas fa-qrcode mr-1"></i>Attach QR code too</button>` : ''}${close}`
       } else if (waiting) {
         labelPanel.innerHTML = `<div class="font-medium mb-1"><i class="fas fa-hourglass-half mr-1"></i>Label requested for ${esc(order)} ${waiting.overdue ? '<span class="text-red-700">(over 15 minutes, no label email yet)</span>' : ''}</div>
           <ol class="list-decimal ml-5 text-xs space-y-0.5">
@@ -1019,10 +1025,13 @@
       } else if (existing) {
         labelPanel.innerHTML = `<div>Order ${esc(order)} already has label <b>${esc(existing.tracking_number)}</b> (${esc(existing.status === 'uploaded' ? 'saved on Amazon' : existing.status)}).</div>
           <div class="mt-2 flex gap-2"><button data-lp="attach" data-id="${existing.id}" class="px-2 py-1 rounded bg-violet-700 text-white text-xs"><i class="fas fa-paperclip mr-1"></i>Attach it to this reply</button>
+          ${existing.has_qr ? `<button data-lp="attach-qr" data-id="${existing.id}" class="px-2 py-1 rounded border border-violet-300 text-xs"><i class="fas fa-qrcode mr-1"></i>Attach QR code</button>` : ''}
           <button data-lp="request" data-replace="1" class="px-2 py-1 rounded border border-violet-300 text-xs">Make a new label instead</button>${close}</div>`
       } else {
+        const cd = await returnsUI?.clickDropReady?.()
         labelPanel.innerHTML = `<div>Make a Royal Mail Tracked Returns label for <b>${esc(order)}</b> and attach it to this reply.</div>
-          <div class="mt-2 flex gap-2"><button data-lp="request" class="px-2 py-1 rounded bg-violet-700 text-white text-xs"><i class="fas fa-tag mr-1"></i>Request label</button>${close}</div>`
+          <div class="mt-2 flex gap-2">${cd ? `<button data-lp="cd" class="px-2 py-1 rounded bg-red-700 text-white text-xs"><i class="fas fa-bolt mr-1"></i>Make label (Click &amp; Drop)</button>` : ''}
+          <button data-lp="request" class="px-2 py-1 rounded ${cd ? 'border border-violet-300' : 'bg-violet-700 text-white'} text-xs"><i class="fas fa-tag mr-1"></i>Request label${cd ? ' (portal)' : ''}</button>${close}</div>`
       }
       labelPanel.querySelectorAll('[data-lp]').forEach((b) => (b.onclick = () => labelAction(b, order)))
     }
@@ -1043,6 +1052,9 @@
         if (act === 'close') { stopPoll(); labelPanel.classList.add('hidden'); return }
         if (act === 'check') return checkForLabel(false)
         if (act === 'cancel') { await axios.post(`/api/return-labels/${b.dataset.id}/cancel`); stopPoll(); return showLabelPanel() }
+        if (act === 'cd') return cdMake(order)
+        if (act === 'attach-qr') { await axios.post(`/api/return-labels/${b.dataset.id}/attach-qr`, { case_id: Number(caseId) }); await loadFiles(); hintQrWording(); return showLabelPanel() }
+        if (act === 'request' && b.dataset.replace && (await returnsUI?.clickDropReady?.())) return cdMake(order, true)
         if (act === 'attach') { await axios.post(`/api/return-labels/${b.dataset.id}/attach`, { case_id: Number(caseId) }); await loadFiles(); hintWording(); return showLabelPanel() }
         if (act === 'request') {
           await axios.post('/api/return-labels/request', { order_id: order, case_id: Number(caseId), replace: !!b.dataset.replace })

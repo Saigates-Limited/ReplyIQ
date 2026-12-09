@@ -181,10 +181,13 @@ export const labelFileName = (tracking: string) => `Royal_Mail_return_label_${tr
 
 /** Put the label PDF on the case's reply (its current unsent draft, or the case until a draft exists). */
 export async function attachLabelToCase(sql: Sql, labelId: number, caseId: number, userId: number | null): Promise<{ ok: true } | { ok: false; error: string }> {
-  const [l] = await sql`SELECT tracking_number, pdf_bytes FROM return_labels WHERE id = ${labelId} AND status <> 'void'`
-  if (!l?.pdf_bytes) return { ok: false, error: 'This label has no PDF stored, so it cannot be attached' }
-  const base64 = Buffer.from(l.pdf_bytes).toString('base64')
-  const r = await addCaseFile(sql, caseId, userId, { filename: labelFileName(l.tracking_number), mime_type: 'application/pdf', base64 })
+  const [l] = await sql`SELECT tracking_number, pdf_bytes, png_bytes FROM return_labels WHERE id = ${labelId} AND status <> 'void'`
+  // PDF as before; a Click & Drop label that came back as an image is attached as a PNG instead.
+  const file = l?.pdf_bytes ? { bytes: l.pdf_bytes, mime: 'application/pdf', name: labelFileName(l.tracking_number) }
+    : l?.png_bytes ? { bytes: l.png_bytes, mime: 'image/png', name: labelFileName(l.tracking_number).replace(/\.pdf$/, '.png') } : null
+  if (!file) return { ok: false, error: 'This label has no PDF stored, so it cannot be attached' }
+  const base64 = Buffer.from(file.bytes).toString('base64')
+  const r = await addCaseFile(sql, caseId, userId, { filename: file.name, mime_type: file.mime, base64 })
   if (!r.ok && r.status !== 409) return { ok: false, error: r.error } // 409 = already attached: fine
   await sql`UPDATE return_labels SET attach_case_id = ${caseId}, attached_at = now() WHERE id = ${labelId}`
   return { ok: true }
