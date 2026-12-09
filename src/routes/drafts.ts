@@ -265,11 +265,13 @@ draftsApi.patch('/drafts/:id', async (c) => {
     const left = String(existing.needs_manager_reason || '').split(';').map((x) => x.trim()).filter((x) => x && !RETIRED.has(x)
       && !(x === 'refund above £15' && !open.some((f) => f.rule === 'refund_over_15')))
     const dropRefundReason = existing.needs_manager && !left.length && String(existing.needs_manager_reason || '').trim() !== '' && !/flagged by model/.test(String(existing.needs_manager_reason))
-    // Editing an approved draft un-approves it — approval must be re-given on the final text.
+    // Editing an approved draft un-approves it, and editing one waiting for approval cancels the request: approval must be
+    // given on the final text (security audit 6 Dec 2026). Saving the same text changes nothing.
+    const textChanged = text !== existing.draft_text
     await sql`
       UPDATE drafts SET draft_text = ${text}, staff_notes = ${notes}, server_findings = ${sql.json(findings as any)},
         check_result = ${serverFail ? 'FAIL' : 'PASS'},
-        status = CASE WHEN status = 'approved' THEN 'draft' ELSE status END,
+        status = CASE WHEN status = 'approved' THEN 'draft' WHEN status = 'pending_approval' AND ${textChanged} THEN 'draft' ELSE status END,
         approved_by = CASE WHEN status = 'approved' THEN NULL ELSE approved_by END,
         approved_at = CASE WHEN status = 'approved' THEN NULL ELSE approved_at END,
         needs_manager = CASE WHEN ${dropRefundReason} THEN FALSE ELSE needs_manager END,
@@ -373,7 +375,13 @@ draftsApi.post('/drafts/:id/approve', requireManager, async (c) => {
     if (!['draft', 'pending_approval'].includes(d.status)) return c.json({ error: `Draft is already ${d.status}` }, 409)
     const serverFail = (d.server_findings ?? []).some((f: any) => f.severity === 'fail')
     if (serverFail) return c.json({ error: 'Fix the failing checks before approving' }, 422)
-    await sql`UPDATE drafts SET status = 'approved', approved_by = ${user.id}, approved_at = now(), updated_at = now() WHERE id = ${id}`
+    // The manager approves the text they saw: if the screen sends the version it showed and the draft has changed since, refuse.
+    const body = (await c.req.json().catch(() => ({}))) as { draft_text?: string }
+    if (typeof body.draft_text === 'string' && body.draft_text !== d.draft_text)
+      return c.json({ error: 'This reply was changed after you opened it. Read the new text, then approve again.' }, 409)
+    const [ok] = await sql`UPDATE drafts SET status = 'approved', approved_by = ${user.id}, approved_at = now(), updated_at = now()
+                           WHERE id = ${id} AND draft_text = ${d.draft_text} AND status IN ('draft', 'pending_approval') RETURNING id`
+    if (!ok) return c.json({ error: 'This reply was changed after you opened it. Read the new text, then approve again.' }, 409)
     return c.json({ draft: await loadDraft(sql, id) })
   } finally {
     await sql.end()

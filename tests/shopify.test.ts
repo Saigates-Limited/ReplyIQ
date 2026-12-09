@@ -171,6 +171,18 @@ test('closed-day replies recognise Saisales cases', () => {
   assert.equal(channelOf({ customer_reply_to: 'jo@example.com' }), null)
 })
 
+// Security audit 6 Dec 2026: the £15 agent limit is per order, counting earlier refunds.
+test('refundAllowed counts earlier refunds on the order for agents; managers unlimited', () => {
+  assert.equal(shop.refundAllowed('agent', 15).ok, true)
+  assert.equal(shop.refundAllowed('agent', 10, 5).ok, true)
+  assert.equal(shop.refundAllowed('agent', 10, 10).ok, false)
+  assert.equal(shop.refundAllowed('agent', 15, 15).ok, false)
+  assert.match((shop.refundAllowed('agent', 10, 10) as any).error, /already had £10\.00 refunded/)
+  assert.equal(shop.refundAllowed('manager', 500, 300).ok, true)
+  assert.equal(shop.refundedSoFar({ refunds: [{ totalRefundedSet: { shopMoney: { amount: '12.50' } } }, { totalRefundedSet: { shopMoney: { amount: '2.5' } } }] }), 15)
+  assert.equal(shop.refundedSoFar({}), 0)
+})
+
 // Security audit 6 Dec 2026: a quoted order number links only when the order's email is the sender's.
 test('orderBelongsTo: same email (any case/spaces) → true; different, missing or empty → false', () => {
   assert.equal(ss.orderBelongsTo({ email: 'Jo@Example.com ' }, 'jo@example.com'), true)

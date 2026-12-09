@@ -8,7 +8,7 @@ import { requireManager, type Vars } from '../auth'
 import {
   shopifyConfigured, shopDomain, shopifyGql, getOrder, findOrderByName, findOrdersByEmail, orderRefsInText, attachOrderToCase, orderFacts,
   planRefund, refundAllowed, createRefund, returnableLines, openReturn, cancelReturn, attachReturnLabel, processReturn, returnOn, addressLines,
-  AGENT_REFUND_LIMIT, SHOPIFY_SCOPES, ShopifyError,
+  AGENT_REFUND_LIMIT, SHOPIFY_SCOPES, ShopifyError, refundedSoFar,
 } from '../shopify'
 import { getSaisalesSettings, saveSaisalesSettings } from '../saisales'
 import { listConnections } from '../gmail'
@@ -173,6 +173,7 @@ shopifyApi.post('/cases/:id/refund', async (c) => {
   if (!(amount > 0)) return c.json({ error: 'Enter the refund amount' }, 400)
   if (Math.round(Number(b.confirm_amount) * 100) / 100 !== amount) return c.json({ error: 'The amount you confirmed differs from the amount entered. Check it and confirm again.' }, 409)
   if (reason.length < 3) return c.json({ error: 'Give a short reason (it is saved on the Shopify refund and in ReplyIQ)' }, 400)
+  // Quick check on this refund alone; the per-order total is checked below once the order is loaded.
   const allowed = refundAllowed(user.role, amount)
   if (!allowed.ok) return c.json({ error: allowed.error }, 403)
   const key = /^[A-Za-z0-9-]{16,64}$/.test(String(b.key ?? '')) ? String(b.key) : crypto.randomUUID()
@@ -180,6 +181,13 @@ shopifyApi.post('/cases/:id/refund', async (c) => {
   let actionId: number | null = null
   try {
     const { o } = await orderForAction(c, sql, id)
+    if (user.role !== 'manager') {
+      // Earlier refunds on this order: what Shopify shows, plus ReplyIQ refunds not yet finished (not on Shopify yet).
+      const [p] = await sql`SELECT COALESCE(sum(amount), 0)::float AS t FROM shopify_actions
+                            WHERE order_gid = ${o.id} AND kind = 'refund' AND status NOT IN ('done', 'failed')`
+      const total = refundAllowed(user.role, amount, refundedSoFar(o) + Number(p?.t ?? 0))
+      if (!total.ok) return c.json({ error: total.error }, 403)
+    }
     const plan = await planRefund(c.env, sql, o.id, amount)
     if ('error' in plan) return c.json({ error: plan.error }, 422)
     // Same click twice (same key) → Shopify's idempotency returns the first refund; ReplyIQ refuses to log a second one.
