@@ -263,6 +263,9 @@ returnsApi.post('/import', requireManager, async (c) => {
                   inspected_at = CASE WHEN ${r.reason}::text IS NOT NULL THEN COALESCE(inspected_at, ${r.return_date ? new Date(r.return_date + 'T12:00:00Z') : new Date()}) ELSE inspected_at END,
                   outcome_at = CASE WHEN ${r.outcome}::text IS NOT NULL THEN COALESCE(outcome_at, now()) ELSE outcome_at END
                 WHERE id = ${item.id}`
+      // The sheet says the phone is back: an existing Label needed / Awaiting return row moves to Received (12 Dec 2026), so the
+      // refund-without-return check sees it. received_by stays empty (it came from the sheet).
+      if (r.return_date) await sql`UPDATE returns SET status = 'received', received_at = COALESCE(received_at, ${new Date(r.return_date + 'T12:00:00Z')}) WHERE id = ${id} AND status IN ('label_needed','expected')`
       if (status === 'closed') await sql`UPDATE returns SET status = 'closed', closed_at = COALESCE(closed_at, now()) WHERE id = ${id}`
       else if (status === 'received' && r.reason) await sql`UPDATE returns SET status = 'inspected' WHERE id = ${id} AND status = 'received'`
     }
