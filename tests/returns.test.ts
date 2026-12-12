@@ -299,3 +299,13 @@ test('Import (d): non-Amazon rows (PO- numbers, other marketplaces) import with 
   assert.equal(regRow('', '').order_id, null); assert.equal(regRow('see notes', '', 'Amazon.co.uk').order_id, null)
   assert.deepEqual(parseOrderId('PO-210-12440920335993639', ''), { order_id: 'PO-210-12440920335993639', non_amazon: true })
 })
+
+// 12 Dec 2026: stray numbers in date cells must not reach Postgres as year 45917
+test('parseUkDate: Excel serials read, out-of-range years rejected', async () => {
+  const { parseUkDate } = await import('../src/returns/importer')
+  assert.equal(parseUkDate('45917'), '2025-09-17')
+  assert.equal(parseUkDate('1/1/45917'), null)
+  assert.equal(parseUkDate('12/12/1999'), null)
+  assert.equal(parseUkDate('03/11/2026'), '2026-11-03')
+  assert.equal(parseUkDate('5 Dec 2026'), '2026-12-05')
+})

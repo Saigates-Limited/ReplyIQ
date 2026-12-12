@@ -82,8 +82,16 @@ export function parseOrderId(orderRaw: string, marketplace: string): { order_id:
 
 /** "DD/MM/YYYY", "D/M/YY", "YYYY-MM-DD", "6 Jan 2026" → YYYY-MM-DD or null. UK day-first. */
 export function parseUkDate(v: string | null | undefined): string | null {
+  const out = parseUkDateRaw(v)
+  // Anything outside 2000-2099 is a typo or a stray number (e.g. "45917" read as a year); treat as unreadable.
+  return out && /^20\d\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(out) ? out : null
+}
+
+function parseUkDateRaw(v: string | null | undefined): string | null {
   const s = String(v ?? '').trim()
   if (!s) return null
+  // Excel serial date (days since 1899-12-30), e.g. 45917 = 2025-09-17
+  if (/^\d{5}(\.\d+)?$/.test(s)) { const n = Math.floor(Number(s)); if (n >= 36526 && n <= 73050) return new Date(Date.UTC(1899, 11, 30) + n * 86400000).toISOString().slice(0, 10); return null }
   let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/)
   if (m) return `${m[1]}-${m[2]}-${m[3]}`
   m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/)
